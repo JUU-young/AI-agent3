@@ -336,10 +336,11 @@ def easyocr_image(data: bytes) -> str:
     return "\n".join(text for _box, text, conf in results if conf >= OCR_MIN_CONFIDENCE)
 
 
-def extract_pdf(path: Path) -> str:
+def extract_pdf(path: Path, ocr: bool = True) -> str:
+    """PDF 의 글자. 글자 층이 없는 스캔 PDF 는 쪽마다 그림으로 바꿔 읽는다 (ocr=False 면 읽지 않고 빈 글자)"""
     from pypdf import PdfReader
     text = "\n".join((p.extract_text() or "") for p in PdfReader(str(path)).pages).strip()
-    if text:
+    if text or not ocr:
         return text
     try:
         import pypdfium2 as pdfium
@@ -364,12 +365,63 @@ def extract_docx(path: Path) -> str:
     return "\n".join(parts).strip()
 
 
-def extract_text(path: Path) -> str:
+PPTX_OCR_MAX = 10  # 글자 없는 발표 자료에서 Qwen 으로 읽을 그림 수 상한 (시간이 오래 걸려서)
+
+
+def extract_pptx(path: Path, ocr: bool = True) -> str:
+    """PPTX: 슬라이드마다 글상자·표·발표자 노트 글자를 순서대로 모은다.
+
+    글자가 거의 없는(그림으로만 만든) 자료면 슬라이드 속 그림을 Qwen 으로 읽는다.
+    """
+    from pptx import Presentation
+    from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+    prs = Presentation(str(path))
+    parts, pictures = [], []
+
+    def walk(shapes):
+        for sh in shapes:
+            if sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+                walk(sh.shapes)
+                continue
+            if sh.has_text_frame:
+                t = sh.text_frame.text.strip()
+                if t:
+                    parts.append(t)
+            if getattr(sh, "has_table", False) and sh.has_table:
+                for row in sh.table.rows:
+                    parts.append(" | ".join(c.text.strip() for c in row.cells))
+            if sh.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                pictures.append(sh)
+
+    for slide in prs.slides:
+        walk(slide.shapes)
+        if slide.has_notes_slide:
+            note = slide.notes_slide.notes_text_frame.text.strip() if slide.notes_slide.notes_text_frame else ""
+            if note:
+                parts.append(note)
+
+    text = "\n".join(parts).strip()
+    if ocr and len(text) < 50 and pictures:
+        read = []
+        for sh in pictures[:PPTX_OCR_MAX]:
+            try:
+                read.append(ocr_image(sh.image.blob))
+            except Exception:
+                continue
+        text = "\n".join([text, *read]).strip()
+    return text
+
+
+def extract_text(path: Path, ocr: bool = True) -> str:
+    """파일의 글자. ocr=False 면 그림 속 글자를 읽는(오래 걸리는) 단계를 건너뛴다 — 스캔 PDF · 그림만 있는 PPTX 는 빈 글자"""
     ext = path.suffix.lower()
     if ext == ".pdf":
-        return extract_pdf(path)
+        return extract_pdf(path, ocr)
     if ext == ".docx":
         return extract_docx(path)
+    if ext == ".pptx":
+        return extract_pptx(path, ocr)
     if ext in IMAGE_EXT:
         return ocr_image(str(path))
     if ext in TEXT_EXT:
@@ -379,7 +431,7 @@ def extract_text(path: Path) -> str:
                 return data.decode(enc).strip()
             except UnicodeDecodeError:
                 continue
-    raise ValueError(f"지원하지 않는 형식입니다: {ext} (PDF, DOCX, TXT, 이미지만 가능)")
+    raise ValueError(f"지원하지 않는 형식입니다: {ext} (PDF, DOCX, PPTX, TXT, 이미지만 가능)")
 
 
 # ───────── 2) 정리 (형태소 분석 + 정규식 + 단서 사전) ─────────
@@ -662,6 +714,30 @@ def ncs_text(names: list[str]) -> list[str]:
     rest = [n for n in names if not any(n in subs for subs in NCS_AREAS.values())]
     out = [f"{area} ({', '.join(subs)})" for area, subs in groups.items() if subs]
     return out + ([f"기타 ({', '.join(rest)})"] if rest else [])
+
+
+KEEP_ALIVE = os.getenv("KEEP_ALIVE", "30m")   # 마지막으로 쓴 뒤 Ollama 가 모델을 메모리에 붙들어 둘 시간
+
+
+def keep_warm() -> None:
+    """Qwen · 임베딩 모델을 미리 메모리에 올려 두고, KEEP_ALIVE 동안 내려가지 않게 한다.
+
+    모델이 내려가 있으면 다음 분석 때 불러오는 데 수 초(느린 노트북은 10초 넘게) 걸린다. 이미 올라가 있으면
+    머무는 시간만 다시 늘린다. Ollama(…/v1 주소)를 쓸 때만 하고, 다른 서버를 쓰거나 실패하면 그냥 넘어간다.
+    """
+    if not QWEN or not QWEN_BASE_URL.endswith("/v1"):
+        return
+    base = QWEN_BASE_URL[:-3]
+    calls = [("/api/generate", {"model": QWEN_MODEL, "keep_alive": KEEP_ALIVE})]   # 글 없이 부르면 불러오기만 한다
+    if "/" not in EMBED_MODEL:
+        calls.append(("/api/embed", {"model": EMBED_MODEL, "input": "준비", "keep_alive": KEEP_ALIVE}))
+    for path, body in calls:
+        try:
+            req = urllib.request.Request(base + path, json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=QWEN_TIMEOUT) as res:
+                res.read()
+        except Exception:
+            pass
 
 
 def qwen_json(prompt: str, schema: dict, fallback: str) -> dict | None:
@@ -1339,7 +1415,7 @@ def reclassify() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="문서·이미지에서 프로그램 정보·활동 유형·핵심 역량을 뽑아 자동 기록하고 묶어서 출력")
-    ap.add_argument("files", nargs="*", help="PDF, DOCX, TXT, 이미지 파일. 없으면 저장된 기록만 출력")
+    ap.add_argument("files", nargs="*", help="PDF, DOCX, PPTX, TXT, 이미지 파일. 없으면 저장된 기록만 출력")
     ap.add_argument("--by", choices=["date", "grade", "type", "skill"], default="date",
                     help="묶는 기준: date(날짜) grade(학년·학기) type(활동 유형) skill(핵심 역량)")
     ap.add_argument("--admission", type=int, metavar="연도", help="입학 연도 (예: 2023). 한 번 넣으면 기억합니다")

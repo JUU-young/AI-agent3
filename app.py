@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import os
 import re
 import subprocess
@@ -46,6 +47,7 @@ import tempfile
 import threading
 import uuid
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, request, send_from_directory
@@ -53,7 +55,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 import extract_keywords as ek
 
 UPLOADS = ek.DATA_DIR / "uploads"
-ALLOWED = {".pdf", ".docx"} | ek.IMAGE_EXT | ek.TEXT_EXT
+ALLOWED = {".pdf", ".docx", ".pptx"} | ek.IMAGE_EXT | ek.TEXT_EXT
 MAX_MB = 50
 MEMO_MAX = 2000  # 기록에 남기는 메모의 최대 글자 수
 # 상세검색에 체크박스로 보여 줄 분류 이름들 (extract_keywords.py 의 사전 순서 그대로).
@@ -79,6 +81,7 @@ def safe_name(raw: str) -> str:
 
 @app.get("/")
 def index():
+    warm_soon()   # 화면을 열면 등록하기 전에 모델을 미리 올려 둔다
     return PAGE
 
 
@@ -114,7 +117,7 @@ def read_file(name: str):
     if request.args.get("download"):
         # 저장: 형식에 상관없이 원본 파일을 같은 이름으로 내려받는다 (DOCX 도 글자가 아니라 DOCX 그대로)
         resp = send_from_directory(UPLOADS, name, as_attachment=True, download_name=name)
-    elif ext == ".docx" or ext in ek.TEXT_EXT:
+    elif ext in (".docx", ".pptx") or ext in ek.TEXT_EXT:
         # 브라우저가 바로 못 여는 DOCX 와, 인코딩이 제각각인 글 파일은 추출한 글자로 보여 준다
         try:
             text = ek.extract_text(UPLOADS / name)
@@ -368,7 +371,7 @@ def ask():
 
 
 def read_upload(f, name: str) -> tuple[Path | None, str]:
-    """올라온 파일 하나를 uploads/ 에 임시 이름으로 받아 글자를 추출한다.
+    """올라온 파일 하나를 uploads/ 에 임시 이름으로 받아 글자를 (그림 속 글자는 빼고) 빠르게 추출한다.
 
     이미지는 글자를 읽지 않고(OCR 을 돌리지 않고) 파일만 받는다. 이때 추출한 글자는 빈 문자열.
     성공하면 (임시 경로, 추출한 글자), 실패하면 (None, 오류 메시지).
@@ -378,7 +381,7 @@ def read_upload(f, name: str) -> tuple[Path | None, str]:
         return None, "파일 이름을 알 수 없습니다"
     ext = Path(name).suffix.lower()
     if ext not in ALLOWED:
-        return None, f"지원하지 않는 형식입니다: {ext or name} (PDF, DOCX, TXT, 이미지만 가능)"
+        return None, f"지원하지 않는 형식입니다: {ext or name} (PDF, DOCX, PPTX, TXT, 이미지만 가능)"
     fd, tmp_path = tempfile.mkstemp(dir=UPLOADS, prefix=".tmp-", suffix=ext)
     os.close(fd)
     tmp = Path(tmp_path)
@@ -386,8 +389,9 @@ def read_upload(f, name: str) -> tuple[Path | None, str]:
     try:
         f.save(tmp)
         if ext not in ek.IMAGE_EXT:  # 이미지는 읽지 않고 저장만 한다
-            with analyze_lock:
-                text = ek.extract_text(tmp)
+            # 글자 층만 빠르게 읽는다. 스캔 PDF · 그림만 있는 PPTX 처럼 그림 속 글자를 읽어야 하는 것은
+            # 빈 글자로 두고, 뒤에서 분류할 때(classify_job) 읽는다
+            text = ek.extract_text(tmp, ocr=False)
     except Exception as e:
         error = str(e) or type(e).__name__
     if error is not None:
@@ -488,7 +492,7 @@ def find_apply(text: str) -> tuple[str | None, str | None]:
 def text_layer(path: Path) -> str:
     """원본 파일의 글자를 가볍게 읽는다 (예전 기록의 신청 기간을 채울 때 씀).
 
-    글자가 들어 있는 PDF · DOCX · 글 파일만 읽는다. 스캔 PDF 와 이미지는 OCR 이 오래 걸려서 읽지 않는다.
+    글자가 들어 있는 PDF · DOCX · PPTX · 글 파일만 읽는다. 스캔 PDF 와 이미지는 OCR 이 오래 걸려서 읽지 않는다.
     """
     ext = path.suffix.lower()
     if ext in ek.IMAGE_EXT:
@@ -496,6 +500,8 @@ def text_layer(path: Path) -> str:
     if ext == ".pdf":
         from pypdf import PdfReader
         return "\n".join((p.extract_text() or "") for p in PdfReader(str(path)).pages)
+    if ext == ".pptx":
+        return ek.extract_pptx(path, ocr=False)
     return ek.extract_text(path)
 
 
@@ -596,11 +602,160 @@ def build_record(group: list[tuple[str, Path, str]]) -> dict:
     return {"file": " + ".join(sorted(names)), "files": names, **item}
 
 
+# ───────── 등록: 바로 저장하고, AI 분류는 뒤에서 ─────────
+# 올리면 파일을 저장하고 '분류 중' 기록(제목 · 날짜만 규칙으로 찾은 것)을 바로 만들어 돌려준다.
+# Qwen 이 읽고 분류하는 오래 걸리는 일은 일꾼 스레드가 하나씩 처리하고, 끝나면 그 기록을 바꿔 끼운다.
+# 기록의 pending 칸 = 작업 번호 (화면은 이 칸이 있으면 'AI 분류 중' 으로 보이고, 없어질 때까지 다시 불러온다)
+jobs: "queue.Queue[dict]" = queue.Queue()
+worker_lock = threading.Lock()
+worker_started = False
+WARM_EVERY = 300           # 초. 화면을 열 때 모델을 미리 올려 두되, 이 간격보다 자주 하지는 않는다
+last_warm = -WARM_EVERY
+
+
+def warm_soon() -> None:
+    """모델을 미리 메모리에 올려 둔다 (뒤에서). 처음 올릴 때 모델을 불러오느라 기다리지 않게"""
+    global last_warm
+    if monotonic() - last_warm < WARM_EVERY:
+        return
+    last_warm = monotonic()
+    threading.Thread(target=ek.keep_warm, daemon=True).start()
+
+
+def start_worker() -> None:
+    global worker_started
+    with worker_lock:
+        if not worker_started:
+            worker_started = True
+            threading.Thread(target=job_loop, daemon=True).start()
+
+
+def job_loop() -> None:
+    while True:
+        job = jobs.get()
+        try:
+            classify_job(job)
+        except Exception as e:   # 일꾼이 멈추면 다음 작업도 못 하므로, 무슨 일이 있어도 다음으로 넘어간다
+            print(f"뒤에서 분류하다 실패했습니다: {e}", file=sys.stderr)
+            settle_failed(job["id"], str(e) or type(e).__name__)
+        finally:
+            ek.keep_warm()   # Ollama 는 요청마다 머무는 시간을 기본값(5분)으로 되돌리므로 다시 늘려 둔다
+
+
+def quick_record(names: list[str], text: str) -> dict:
+    """AI 없이 금방 만드는 임시 기록: 제목 · 진행 날짜 · 신청 기간만 규칙으로 찾는다 (분류는 비워 둠)"""
+    item = {"title": Path(names[0]).stem, "start": None, "end": None, "keywords": [], "program": ""}
+    if text.strip():
+        try:
+            item["title"] = ek.find_title(text) or item["title"]
+            item["start"], item["end"] = ek.find_dates(text)
+        except Exception:
+            pass
+    item["apply_start"], item["apply_end"] = find_apply(text)
+    item.update(types=[], skills=[], ncs=[])
+    if len(names) > 1:
+        return {"file": " + ".join(sorted(names)), "files": names, **item}
+    return {"file": names[0], **item}
+
+
+KEEP_FIELDS = ("types", "skills", "ncs", "checked", "ai_classes")   # 사람이 직접 고른 분류
+
+
+def carry_over(item: dict, olds: list[dict | None], memo: str = "") -> None:
+    """다시 등록하거나 분류가 끝나 기록을 바꿔 끼울 때, 사람이 남긴 것(메모 · 관심 · 직접 고른 분류)은 이어 받는다"""
+    olds = [o for o in olds if o]
+    if memo:
+        item["memo"] = memo
+    else:
+        old_memo = next((o["memo"] for o in olds if o.get("memo")), None)
+        if old_memo:
+            item["memo"] = old_memo  # 메모 없이 다시 등록해도 전에 적어 둔 메모는 남긴다
+    if any(o.get("fav") for o in olds):
+        item["fav"] = True
+    checked = next((o for o in olds if o.get("checked")), None)
+    if checked:
+        item.update({k: checked[k] for k in KEEP_FIELDS if k in checked})
+
+
+def classify_job(job: dict) -> None:
+    """작업 하나: (필요하면 그림 속 글자를 읽고) 같은 활동끼리 묶은 뒤, 묶음마다 Qwen 으로 분석해 임시 기록을 바꿔 끼운다"""
+    ready: list[tuple[str, Path, str]] = []
+    problems: dict[str, str] = {}
+    for name in job["names"]:
+        path = UPLOADS / name
+        text = job["texts"].get(name) or ""
+        if not text.strip() and Path(name).suffix.lower() not in ek.IMAGE_EXT and path.is_file():
+            try:
+                with analyze_lock:
+                    text = ek.extract_text(path)   # 스캔 PDF · 그림만 있는 PPTX: 이제 그림 속 글자를 읽는다
+            except Exception as e:
+                problems[name] = str(e) or type(e).__name__
+        ready.append((name, path, text))
+    results: list[tuple[list[str], dict | None, str | None]] = []   # (파일들, 새 기록, 실패 이유)
+    for group in plan_groups(ready, job["mode"]):
+        names = [n for n, _, _ in group]
+        try:
+            results.append((names, build_record(group), None))
+        except Exception as e:
+            reason = next((problems[n] for n in names if n in problems), None) or str(e) or type(e).__name__
+            results.append((names, None, reason))
+    with db_lock:
+        records = ek.load()
+        holders = {it["file"]: it for it in records if it.get("pending") == job["id"]}
+        if not holders:
+            return   # 분류하는 사이에 임시 기록을 모두 지웠다: 다시 넣지 않는다
+        by_key = {it["file"]: it for it in records if it.get("pending") != job["id"]}
+        for names, item, reason in results:
+            olds = [holders.get(" + ".join(sorted(names)) if len(names) > 1 else names[0]),
+                    *(holders.get(n) for n in names)]
+            if not any(olds):
+                continue   # 이 묶음의 임시 기록은 분류하는 사이에 지웠다
+            if item is None:
+                # 분석 실패: 임시 기록을 그대로 두되 '분류 중' 표시를 거두고 이유를 남긴다
+                for old in {id(o): o for o in olds if o}.values():
+                    old.pop("pending", None)
+                    old["types"] = old.get("types") or [ek.OTHER_TYPE]
+                    old["ai_error"] = reason
+                    by_key[old["file"]] = old
+                continue
+            carry_over(item, [*olds, by_key.get(item["file"])])
+            by_key[item["file"]] = item
+        ek.save(list(by_key.values()))
+
+
+def settle_failed(job_id: str, reason: str) -> None:
+    """작업이 통째로 실패했을 때: 그 작업의 임시 기록들에서 '분류 중' 표시를 거둔다"""
+    with db_lock:
+        records = ek.load()
+        for it in records:
+            if it.get("pending") == job_id:
+                it.pop("pending", None)
+                it["types"] = it.get("types") or [ek.OTHER_TYPE]
+                it["ai_error"] = reason
+        ek.save(records)
+
+
+def resume_jobs() -> None:
+    """지난번에 분류를 마치기 전에 꺼졌으면, 남은 '분류 중' 기록을 다시 분류한다 (서버를 켤 때)"""
+    with db_lock:
+        pending = [it for it in ek.load() if it.get("pending")]
+    by_job: dict[str, list[dict]] = {}
+    for it in pending:
+        by_job.setdefault(str(it["pending"]), []).append(it)
+    for job_id, holders in by_job.items():
+        names = [n for it in holders for n in record_files(it)]
+        mode = holders[0].get("pending_mode") or ("auto" if len(holders) > 1 else "one")
+        jobs.put({"id": job_id, "names": names, "texts": {}, "mode": mode})
+    if by_job:
+        start_worker()
+
+
 @app.post("/api/upload")
 def upload():
-    """올라온 파일들을 기록으로 저장한다.
+    """올라온 파일들을 저장하고 '분류 중' 기록을 바로 돌려준다. AI 분류는 뒤에서 한다 (classify_job).
 
     form 의 group: one(기본) = 전부 이어 붙여 기록 1건, auto = 내용을 보고 같은 활동끼리만 묶어 묶음마다 기록 1건.
+    auto 는 어떻게 묶일지 분류가 끝나야 알 수 있으므로, 그때까지는 파일마다 임시 기록을 하나씩 보여 준다.
     """
     uploaded = [f for f in request.files.getlist("file") if f.filename]
     if not uploaded:
@@ -626,39 +781,29 @@ def upload():
         return jsonify(error=skipped[0]["error"] if len(skipped) == 1 else "읽을 수 있는 파일이 없습니다",
                        skipped=skipped), 422
 
-    saved: list[dict] = []
-    failed: list[dict] = []   # 분석하지 못한 묶음 (다른 묶음은 그대로 저장한다)
-    for group in plan_groups(ready, mode):
-        item, error = None, None
-        try:
-            item = build_record(group)
-            with db_lock:
-                for name, tmp, _ in group:
-                    os.replace(tmp, UPLOADS / name)
-                records = {it["file"]: it for it in ek.load()}
-                old = records.get(item["file"])
-                if memo:
-                    item["memo"] = memo
-                elif old and old.get("memo"):
-                    item["memo"] = old["memo"]  # 메모 없이 다시 등록해도 전에 적어 둔 메모는 남긴다
-                if old and old.get("fav"):
-                    item["fav"] = True
-                if old and old.get("checked"):
-                    # 사람이 직접 고른 분류는 다시 등록해도 그대로 둔다
-                    item.update({k: old[k] for k in ("types", "skills", "ncs", "checked", "ai_classes") if k in old})
-                records[item["file"]] = item  # 같은 파일(같은 묶음)을 다시 올리면 기록을 새로 덮어씀
-                ek.save(list(records.values()))
-        except Exception as e:
-            error = str(e) or type(e).__name__
-        if error is not None:
-            for _, tmp, _ in group:
-                discard(tmp)
-            failed.append({"files": [n for n, _, _ in group], "error": error})
-        else:
-            saved.append(public(item))
-    if not saved:
-        return jsonify(error=failed[0]["error"], skipped=skipped, failed=failed), 422
-    return jsonify(item=saved[0], items=saved, skipped=skipped, failed=failed)
+    mode = "auto" if mode == "auto" and len(ready) > 1 else "one"
+    job_id = uuid.uuid4().hex[:12]
+    shells = ([quick_record([n], t) for n, _, t in ready] if mode == "auto"
+              else [quick_record([n for n, _, _ in ready], "\n".join(t for _, _, t in ready))])
+    try:
+        with db_lock:
+            for name, tmp, _ in ready:
+                os.replace(tmp, UPLOADS / name)
+            records = {it["file"]: it for it in ek.load()}
+            for shell in shells:
+                carry_over(shell, [records.get(shell["file"])], memo)
+                shell["pending"], shell["pending_mode"] = job_id, mode
+                records[shell["file"]] = shell  # 같은 파일(같은 묶음)을 다시 올리면 기록을 새로 덮어씀
+            ek.save(list(records.values()))
+    except Exception as e:
+        for _, tmp, _ in ready:
+            discard(tmp)
+        return jsonify(error=str(e) or type(e).__name__, skipped=skipped), 500
+    jobs.put({"id": job_id, "names": [n for n, _, _ in ready], "texts": {n: t for n, _, t in ready},
+              "mode": mode})
+    start_worker()
+    saved = [public(s) for s in shells]
+    return jsonify(item=saved[0], items=saved, skipped=skipped, failed=[], pending=True)
 
 
 # ───────── 관심 프로그램 알림 (일주일 전 · 하루 전 · 12시간 전) ─────────
@@ -854,6 +999,13 @@ PAGE = """<!doctype html>
   .nav-link:hover:not(:disabled), .nav-link.on { color: #fff; }
   .nav-link:hover:not(:disabled) .i, .nav-link.on .i { color: #fff; }
   .nav-link.on { font-weight: 700; }
+  /* 상세 AI 검색: 누르면 아래로 하위 메뉴(AI 기반 검색 · 키워드 기반 검색)가 펼쳐진다 */
+  .nav-parent { font: inherit; text-align: left; background: none; border: 0; }
+  .nav-parent .caret { margin-left: auto; transition: transform .2s ease; }
+  .nav-parent[aria-expanded="true"] .caret { transform: rotate(180deg); }
+  .nav-sub .nav-link { padding: .55rem 1rem .55rem 2.8rem; font-size: .92em; }
+  .nav-sub .nav-link::before { content: ''; width: .35rem; height: .35rem; margin-right: .2rem; border-radius: 50%;
+                               background: currentColor; opacity: .6; }
   .nav-link:disabled { opacity: .5; cursor: default; }
   .side-foot { display: flex; justify-content: center; }
   #side-toggle { display: grid; place-items: center; width: 2.5rem; height: 2.5rem; cursor: pointer;
@@ -892,6 +1044,8 @@ PAGE = """<!doctype html>
                 font-weight: 800; line-height: 1.15rem; text-align: center; color: #fff; background: var(--bad);
                 border-radius: 99px; }
   .page { flex: 1; padding: 0 1.5rem; }
+  .head-acts { display: flex; flex-wrap: wrap; gap: .5rem; }
+  .head-acts [hidden] { display: none; }
   .page-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem;
                margin-bottom: 1.5rem; }
   h1 { margin: 0; font-size: 1.75rem; font-weight: 400; line-height: 1.2; color: var(--ink); }
@@ -1036,6 +1190,15 @@ PAGE = """<!doctype html>
   .dday { flex: none; min-width: 3.4rem; padding: .15rem .4rem; font-size: .8rem; text-align: center;
           border-radius: .35rem; }
   .due { display: inline-block; margin-left: .5rem; padding: 0 .55rem; font-size: .75rem; border-radius: 99px; }
+  /* AI 가 뒤에서 분류하는 중인 기록 */
+  /* 포트폴리오 검색: AI 기반 · 키워드 기반 중 고른 것만 보여 준다 */
+  #view-search[data-mode="ai"] .kw-part, #view-search[data-mode="kw"] .ai-part { display: none; }
+  .busy { display: inline-flex; align-items: center; gap: .35rem; margin-left: .5rem; padding: 0 .55rem; font-size: .75rem;
+          font-weight: 800; white-space: nowrap; color: #8a5a00; background: #fff4d6; border-radius: 99px; }
+  .busy::before { content: ''; width: .6rem; height: .6rem; border: 2px solid currentColor; border-right-color: transparent;
+                  border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .ai-err { color: var(--bad); }
 
   /* ── 파일 등록 ── */
   #drop { display: block; padding: 2rem 1.25rem; text-align: center; cursor: pointer; background: var(--page);
@@ -1239,6 +1402,44 @@ PAGE = """<!doctype html>
   #cls-err { margin: 0; min-height: 1.2em; font-size: .8rem; color: var(--bad); }
   .cls-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 4px; }
   .cls-row .checked { font-size: .78rem; color: var(--ok); }
+  /* ── 시작 화면 ── */
+  #intro { position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; background: #fff;
+           transition: opacity .45s ease, transform .45s ease; }
+  #intro.leave { opacity: 0; transform: translateY(-2rem); pointer-events: none; }
+  .intro-top { display: flex; align-items: center; height: 4.375rem; padding: 0 2rem; border-bottom: 1px solid var(--line); }
+  .intro-top img { height: 2.3rem; width: auto; }
+  .intro-main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+                gap: 1.6rem; padding: 2rem 1.25rem 6rem; text-align: center; }
+  .intro-main h1 { margin: 0; font-size: clamp(2rem, 5.2vw, 4.2rem); line-height: 1.3; color: #1f2233;
+                   letter-spacing: -.02em; animation: intro-up .7s ease both; }
+  .intro-main h1, .intro-main p { word-break: keep-all; }
+  .intro-main p { margin: 0; font-size: clamp(1rem, 1.7vw, 1.35rem); color: var(--text); animation: intro-up .7s .12s ease both; }
+  .intro-acts { display: flex; flex-wrap: wrap; justify-content: center; gap: .9rem; margin-top: 1.2rem;
+                animation: intro-up .7s .24s ease both; }
+  .intro-acts button { min-width: 13rem; padding: 1rem 2rem; font: inherit; font-size: 1.1rem; border-radius: .6rem;
+                       cursor: pointer; transition: background-color .15s ease, transform .15s ease; }
+  .intro-acts button:hover { transform: translateY(-2px); }
+  .intro-go { color: #fff; background: var(--primary); border: 2px solid var(--primary); }
+  .intro-go:hover { background: var(--primary-dark); border-color: var(--primary-dark); }
+  #intro [hidden] { display: none; }
+  #intro-pick h2 { margin: 0; font-size: clamp(1.6rem, 3.4vw, 2.6rem); color: #1f2233; animation: intro-up .5s ease both; }
+  .pick-box { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.1rem; width: min(60rem, 100%);
+              padding: 1.6rem; border: 3px solid #1f2233; border-radius: .9rem; background: #fff;
+              animation: intro-up .5s .08s ease both; }
+  .pick { display: flex; flex-direction: column; align-items: center; gap: .7rem; padding: 2.2rem 1rem; font: inherit;
+          color: #1f2233; background: #f6f8fd; border: 2px solid var(--line); border-radius: .7rem; cursor: pointer;
+          word-break: keep-all; transition: border-color .15s ease, background-color .15s ease, transform .15s ease; }
+  .pick:hover, .pick:focus-visible { border-color: var(--primary); background: #4e73df12; transform: translateY(-3px); }
+  .pick .i { width: 2.8rem; height: 2.8rem; color: var(--primary); }
+  .pick strong { font-size: 1.45rem; }
+  .pick span { font-size: .95rem; color: var(--text); }
+  .pick-back { font: inherit; font-size: .95rem; color: var(--text); background: none; border: 0; cursor: pointer; padding: .4rem .8rem; }
+  .pick-back:hover { color: var(--primary); }
+  .pick-box.two { grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(48rem, 100%); }
+  #intro-find h2 { margin: 0; font-size: clamp(1.6rem, 3.4vw, 2.6rem); color: #1f2233; animation: intro-up .5s ease both; }
+  @media (max-width: 720px) { .pick-box, .pick-box.two { grid-template-columns: 1fr; } .pick { padding: 1.3rem 1rem; } }
+  @keyframes intro-up { from { opacity: 0; transform: translateY(1rem); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { #intro, .intro-main, .intro-main * { animation: none; transition: none; } }
   /* 관심 프로그램 알림: 오른쪽 위에 쌓인다 */
   #toasts { position: fixed; top: 5rem; right: 1rem; z-index: 60; display: grid; gap: .5rem; width: min(22rem, calc(100vw - 2rem)); }
   .toast { display: grid; grid-template-columns: 1fr auto; gap: .2rem .5rem; padding: .75rem .9rem; background: #fff;
@@ -1293,6 +1494,27 @@ PAGE = """<!doctype html>
 
   /* ── 화면 두 개: 홈(대시보드 · 타임라인)과 상세검색. 바뀔 때 살짝 떠오르며 나타난다 ── */
   .view:not([hidden]) { animation: view-in .35s ease both; }
+  .view { padding-bottom: 6rem; }   /* 양쪽 아래 이동 버튼에 내용이 가리지 않게 */
+  /* 양쪽 이동 버튼으로 넘어갈 때는 그쪽 방향에서 미끄러져 들어온다 */
+  body[data-slide="next"] .view:not([hidden]) { animation: view-next .4s ease both; }
+  body[data-slide="prev"] .view:not([hidden]) { animation: view-prev .4s ease both; }
+  @keyframes view-next { from { opacity: 0; transform: translateX(3rem); } to { opacity: 1; transform: none; } }
+  @keyframes view-prev { from { opacity: 0; transform: translateX(-3rem); } to { opacity: 1; transform: none; } }
+  .flip { position: fixed; bottom: 2.5rem; z-index: 35; display: flex; align-items: center; gap: .7rem;
+          padding: .85rem 1.15rem; font: inherit; color: #1f2233; background: #fff; border: 2px solid #1f2233;
+          border-radius: .8rem; box-shadow: 0 .4rem 1.2rem rgba(0, 0, 0, .12); cursor: pointer;
+          transition: transform .15s ease, border-color .15s ease, color .15s ease; }
+  .flip.prev { left: 1.5rem; text-align: left; }
+  .flip.next { right: 1.5rem; text-align: right; }
+  .flip:hover, .flip:focus-visible { color: var(--primary); border-color: var(--primary); }
+  .flip.prev:hover { transform: translateX(-3px); }
+  .flip.next:hover { transform: translateX(3px); }
+  .flip .arr { font-size: 1.2rem; color: var(--primary); }
+  .flip-ico svg { display: block; width: 1.7rem; height: 1.7rem; fill: none; stroke: var(--primary); stroke-width: 2;
+                  stroke-linecap: round; stroke-linejoin: round; }
+  .flip small { display: block; font-size: .72rem; color: var(--text); }
+  .flip b { font-size: 1.05rem; white-space: nowrap; }
+  @media (max-width: 575px) { .flip { bottom: 1rem; padding: .55rem .75rem; } .flip small, .flip-ico { display: none; } }
   @keyframes view-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
 
   /* ── AI 분류기: 프롬프트 칸, 판단 과정(단계마다 한 줄), 연관성 높은 활동 ── */
@@ -1343,29 +1565,30 @@ PAGE = """<!doctype html>
 <body>
 <nav id="side" aria-label="주 메뉴">
   <div class="side-in">
-    <a class="brand" id="brand" href="#page-top" aria-label="활동 기록 홈 화면으로">
+    <a class="brand" id="brand" href="#page-top" aria-label="활동 기록 워크플로우 화면으로">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h3"/></svg>
       <span class="brand-text">활동 기록</span>
     </a>
     <hr class="tight">
     <a class="nav-link on" id="go-home" href="#page-top" aria-current="page">
-      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-6h4v6"/></svg>
-      <span>홈 화면</span>
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+      <span>워크플로우</span>
     </a>
     <hr>
     <div class="side-head">기록</div>
-    <a class="nav-link" href="#card-soon">
-      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 2H4z"/><path d="M10 22h4"/></svg>
-      <span>다가오는 일정</span>
-    </a>
     <a class="nav-link" id="nav-upload" href="#upload">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg>
       <span>파일 등록</span>
     </a>
-    <a class="nav-link" id="nav-search" href="#search">
+    <button type="button" class="nav-link nav-parent" id="nav-search" aria-expanded="false" aria-controls="nav-search-sub">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
-      <span>상세검색 · AI 분류기</span>
-    </a>
+      <span>상세 AI 검색</span>
+      <svg class="i caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+    </button>
+    <div class="nav-sub" id="nav-search-sub" hidden>
+      <a class="nav-link" id="nav-search-ai" href="#search-ai"><span>AI 기반 검색</span></a>
+      <a class="nav-link" id="nav-search-kw" href="#search-kw"><span>키워드 기반 검색</span></a>
+    </div>
     <a class="nav-link" href="#card-timeline">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v18M11 7h9M11 16h9"/><circle cx="6" cy="7" r="2" fill="currentColor"/><circle cx="6" cy="16" r="2" fill="currentColor"/></svg>
       <span>활동 타임라인 · 달력</span>
@@ -1574,7 +1797,7 @@ PAGE = """<!doctype html>
         <div class="card-head"><h2 id="h-upload">파일 등록</h2></div>
         <div class="card-body">
           <label id="drop">
-            <input type="file" id="pick" multiple accept=".pdf,.docx,.txt,.md,.csv,image/*">
+            <input type="file" id="pick" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv,image/*">
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg>
             <strong>여기에 파일을 끌어다 놓으세요</strong>
           </label>
@@ -1615,14 +1838,24 @@ PAGE = """<!doctype html>
    <!-- 상세검색 화면: AI 분류기 + 조건으로 고르기 + 검색 결과 -->
    <div class="view" id="view-search" hidden>
     <div class="page-head">
-      <h1>상세검색</h1>
+      <h1 id="search-title">상세검색</h1>
+      <div class="head-acts">
+        <button type="button" class="btn" id="to-search-kw" hidden>
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+          키워드 기반 검색
+        </button>
+        <button type="button" class="btn" id="to-search-ai" hidden>
+          <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4z"/></svg>
+          AI 기반 검색
+        </button>
       <button type="button" class="btn back-home">
         <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-6h4v6"/></svg>
         홈 화면으로
       </button>
+      </div>
     </div>
 
-    <div class="grid">
+    <div class="grid ai-part">
       <section class="card c12" id="card-ai" aria-labelledby="h-ai">
         <div class="card-head">
           <h2 id="h-ai">AI 분류기 <span>AI가 질문을 이해하고, 필요한 활동 기록만 골라 줍니다</span></h2>
@@ -1650,7 +1883,7 @@ PAGE = """<!doctype html>
     </div>
 
     <!-- 상세검색: 아래 '검색 결과' 에 보일 기록을 고른다 -->
-    <div class="grid">
+    <div class="grid kw-part">
       <section class="card c12" id="card-search" aria-labelledby="h-search">
         <div class="card-head"><h2 id="h-search">상세검색</h2></div>
         <div class="card-body flush search">
@@ -1690,7 +1923,7 @@ PAGE = """<!doctype html>
       </section>
     </div>
 
-    <div class="grid">
+    <div class="grid kw-part">
       <section class="card c12" id="card-results" aria-labelledby="h-results">
         <div class="card-head">
           <h2 id="h-results">검색 결과 <span id="s-count"></span></h2>
@@ -1756,6 +1989,67 @@ PAGE = """<!doctype html>
     <p>입학 문의 033-250-8828 | IT 문의 033-250-7119</p>
   </footer>
 </div>
+<!-- 시작 화면: 앱을 열면 먼저 보이고, '바로 시작하기' 를 누르면 대시보드로 들어간다 -->
+<section id="intro" aria-labelledby="intro-title" hidden>
+  <header class="intro-top">
+    <img src="/static/knu-logo.png" alt="강원대학교 KANGWON NATIONAL UNIVERSITY" width="277" height="58">
+  </header>
+  <div class="intro-main" id="intro-hero">
+    <h1 id="intro-title">흩어진 활동 기록,<br>AI가 한눈에 정리해요</h1>
+    <p>공고문, 감상문, 보고서를 올리기만 하면 분류부터 일정 알림까지 알아서 챙겨 드려요</p>
+    <div class="intro-acts">
+      <button type="button" class="intro-go" id="intro-start">시작하기</button>
+    </div>
+  </div>
+  <div class="intro-main" id="intro-pick" hidden>
+    <h2 id="pick-title">무엇을 할까요?</h2>
+    <div class="pick-box" role="group" aria-labelledby="pick-title">
+      <button type="button" class="pick" data-go="home">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>
+        <strong>워크플로우</strong>
+        <span>전체 일정과 활동을 한눈에 봐요</span>
+      </button>
+      <button type="button" class="pick" data-go="upload">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg>
+        <strong>AI 분류</strong>
+        <span>파일을 올리면 AI가 알아서 분류해요</span>
+      </button>
+      <button type="button" class="pick" data-next="intro-find">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
+        <strong>포트폴리오 검색</strong>
+        <span>AI나 키워드로 활동 기록을 찾아요</span>
+      </button>
+    </div>
+    <button type="button" class="pick-back" data-back="intro-hero">← 처음으로</button>
+  </div>
+  <div class="intro-main" id="intro-find" hidden>
+    <h2 id="find-title">어떻게 찾을까요?</h2>
+    <div class="pick-box two" role="group" aria-labelledby="find-title">
+      <button type="button" class="pick" data-go="search-ai">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.6L12 15l-1.8-4.4L5.5 9l4.7-1.4z"/><path d="M18 15l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z"/></svg>
+        <strong>AI 기반 검색</strong>
+        <span>"리더십을 보여 준 경험" 처럼 질문하면 AI가 맞는 기록을 골라 줘요</span>
+      </button>
+      <button type="button" class="pick" data-go="search-kw">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
+        <strong>키워드 기반 검색</strong>
+        <span>단어 · 날짜 · 분류를 골라 딱 맞는 기록만 찾아요</span>
+      </button>
+    </div>
+    <button type="button" class="pick-back" data-back="intro-pick">← 이전으로</button>
+  </div>
+</section>
+<!-- 화면 양쪽 아래: 지금 화면의 앞뒤 화면으로 넘어가는 버튼 (워크플로우 · AI 분류 · 포트폴리오 검색 을 돌아가며) -->
+<nav id="flip" aria-label="다른 화면으로 이동">
+  <button type="button" class="flip prev" id="flip-prev">
+    <span class="arr" aria-hidden="true">←</span><span class="flip-ico" aria-hidden="true"></span>
+    <span class="flip-txt"><small>이전 화면</small><b></b></span>
+  </button>
+  <button type="button" class="flip next" id="flip-next">
+    <span class="flip-txt"><small>다음 화면</small><b></b></span>
+    <span class="flip-ico" aria-hidden="true"></span><span class="arr" aria-hidden="true">→</span>
+  </button>
+</nav>
 <div id="toasts" role="status" aria-live="polite"></div>
 <div id="bear-walk" aria-hidden="true"><img src="/static/bear-walk.webp" alt=""></div>
 
@@ -1920,7 +2214,12 @@ async function send(group, memo, mode) {
       throw new Error(data.error);
     }
     const items = data.items || [data.item];
-    li.textContent = items.length > 1 ? `${label} — 서로 다른 활동 ${items.length}건으로 나눠 등록했습니다`
+    if (data.pending) {
+      // 파일은 바로 저장됐고, AI 분류는 뒤에서 한다. 끝나면 알림(toast)으로 알려 준다
+      li.textContent = `${label} — 등록했습니다. AI가 분류하는 중…`;
+      li.className = 'ok';
+      watchJob(items[0].pending, items.flatMap(filesOf));
+    } else li.textContent = items.length > 1 ? `${label} — 서로 다른 활동 ${items.length}건으로 나눠 등록했습니다`
                                       : `${label} — 등록 완료: ${items[0].title}`;
     li.className = 'ok';
     const today = todayText();
@@ -2167,7 +2466,7 @@ $('run-search').addEventListener('click', runSearch);
 $('q').addEventListener('input', markDirty);
 $('q-form').addEventListener('submit', e => {
   e.preventDefault();
-  setView('search');
+  setView('search-kw');
   goTo('card-results');
   runSearch();
 });
@@ -2325,12 +2624,47 @@ function matches(it) {
   return FACETS.every(key => !applied[key].length || valuesOf(it, key).some(v => applied[key].includes(v)));
 }
 
-async function refresh() {
-  records = await (await fetch('/api/items')).json();
-  renderDashboard();
-  renderFilters();
-  renderList();
-  renderCalendar();
+let shownJson = '';   // 마지막으로 그린 기록 (바뀐 게 없으면 다시 그리지 않아, 펼쳐 둔 기록이 접히지 않게)
+async function refresh(force = true) {
+  const text = await (await fetch('/api/items')).text();
+  if (force || text !== shownJson) {
+    shownJson = text;
+    records = JSON.parse(text);
+    renderDashboard();
+    renderFilters();
+    renderList();
+    renderCalendar();
+  }
+  checkJobs();
+}
+
+// ── 뒤에서 하는 AI 분류: 끝날 때까지 몇 초마다 다시 불러오고, 끝나면 알려 준다 ──
+const JOB_POLL_MS = 3000;
+const jobs = new Map();   // 작업 번호 → 올린 파일 이름들
+let jobTimer = null;
+function watchJob(id, names) {
+  if (id) jobs.set(id, names);
+}
+function checkJobs() {
+  for (const r of records) {   // 새로 고침해서 들어와도, 분류 중인 기록이 끝나면 알려 준다
+    if (r.pending) jobs.set(r.pending, [...new Set([...(jobs.get(r.pending) || []), ...filesOf(r)])]);
+  }
+  for (const [id, names] of jobs) {
+    if (records.some(r => r.pending === id)) continue;
+    jobs.delete(id);
+    const done = records.filter(r => filesOf(r).some(n => names.includes(n)));
+    done.forEach(r => fresh.add(r.file));
+    const failed = done.filter(r => r.ai_error);
+    if (!done.length) continue;
+    toast({
+      title: failed.length ? 'AI 분류를 하지 못한 기록이 있어요' : 'AI 분류가 끝났어요',
+      body: done.length > 1 ? `서로 다른 활동 ${done.length}건으로 정리했어요: ${done.map(r => r.title).join(', ')}`
+                            : `${done[0].title} — ${(done[0].types || []).join(', ') || '분류 없음'}`,
+      file: done[0].file,
+    });
+  }
+  clearTimeout(jobTimer);
+  if (records.some(r => r.pending)) jobTimer = setTimeout(() => refresh(false).catch(() => {}), JOB_POLL_MS);
 }
 
 // ── 관심 활동 ──
@@ -2747,6 +3081,7 @@ function drawRecords(box, items, emptyText) {
     const period = it.end && it.end !== it.start ? ` ~ ${it.end}` : '';
     add(line, 'span', (it.start || '날짜 없음') + period).className = 'when';
     // 아직 오지 않은 날짜가 있으면 가장 가까운 것 하나를 딱지로 붙인다: '신청 마감 D-3', '프로그램 시작 D-21'
+    if (it.pending) add(line, 'span', 'AI 분류 중').className = 'busy';
     const next = upcomingOf(it, today).sort((a, b) => a.left - b.left)[0];
     if (next) {
       add(line, 'span', `${next.kind} ${dday(next.left)}`).className = next.left <= NEAR_DAYS ? 'due near' : 'due';
@@ -2831,10 +3166,17 @@ function drawRecords(box, items, emptyText) {
       add(p, 'b', 'AI 요약');
       add(p, 'i', it.activity);
     }
+    if (it.ai_error) {
+      const p = add(kids, 'p');
+      p.className = 'tags ai-err';
+      add(p, 'b', 'AI 분류 실패');
+      add(p, 'i', it.ai_error);
+    }
     const old = '예전 기록이라 비어 있습니다 (다시 등록하면 채워집니다)';
-    tagRow(kids, '활동 유형', it.types, it.types ? '없음' : old);
-    tagRow(kids, '핵심 역량', it.skills, it.skills ? '단서 부족' : old);
-    tagRow(kids, '직업기초능력', it.ncs && ncsText(it.ncs), it.ncs ? '단서 부족' : old);
+    const wait = 'AI가 분류하는 중…';
+    tagRow(kids, '활동 유형', it.types, it.pending ? wait : it.types ? '없음' : old);
+    tagRow(kids, '핵심 역량', it.skills, it.pending ? wait : it.skills ? '단서 부족' : old);
+    tagRow(kids, '직업기초능력', it.ncs && ncsText(it.ncs), it.pending ? wait : it.ncs ? '단서 부족' : old);
     const fix = add(kids, 'div');
     fix.className = 'cls-row';
     const edit = add(fix, 'button', '✎ 분류 직접 고르기');
@@ -2893,7 +3235,12 @@ for (const id of ['go-home', 'brand']) {
   });
 }
 // 펼친 메뉴는 메뉴 항목을 고르거나, 메뉴 밖을 누르거나, Esc 를 누르면 다시 위로 접힌다
-$('side').addEventListener('click', e => { if (e.target.closest('.nav-link')) setMenu(false); });
+$('side').addEventListener('click', e => { if (e.target.closest('.nav-link:not(.nav-parent)')) setMenu(false); });
+$('nav-search').addEventListener('click', () => {
+  const open = $('nav-search').getAttribute('aria-expanded') !== 'true';
+  $('nav-search').setAttribute('aria-expanded', String(open));
+  $('nav-search-sub').hidden = !open;
+});
 document.addEventListener('click', e => {
   if (document.body.classList.contains('menu') && !e.target.closest('#side, #menu-btn')) setMenu(false);
 });
@@ -2908,6 +3255,8 @@ new ResizeObserver(() => {
 
 // ── 화면 바꾸기: 주소 끝이 #upload 이면 파일 등록, #search 이면 상세검색, 아니면 홈 화면.
 //    뒤로 가기 · 앞으로 가기도 따라간다 ──
+$('to-search-kw').addEventListener('click', () => { setView('search-kw'); window.scrollTo(0, 0); });
+$('to-search-ai').addEventListener('click', () => { setView('search-ai'); window.scrollTo(0, 0); $('ai-q').focus(); });
 const VIEWS = { home: ['view-home', 'go-home'], upload: ['view-upload', 'nav-upload'], search: ['view-search', 'nav-search'] };
 document.querySelector('.knu-logo').addEventListener('click', e => {   // 로고: 홈 화면 맨 위로
   e.preventDefault();
@@ -2923,8 +3272,51 @@ for (const btn of document.querySelectorAll('.back-home')) {
 window.addEventListener('popstate', route);
 window.addEventListener('hashchange', route);
 
+// 상세검색 화면을 한 가지 검색만 보이게 여는 주소: #search-ai (AI 기반) · #search-kw (키워드 기반)
+const SEARCH_MODES = { 'search-ai': ['ai', 'AI 기반 검색'], 'search-kw': ['kw', '키워드 기반 검색'] };
+
+// 양쪽 아래 이동 버튼: 세 화면을 차례로 돌아가며, 지금 화면의 앞 화면은 왼쪽, 뒤 화면은 오른쪽에 둔다
+const FLIP = [
+  { key: 'home', label: '워크플로우',
+    icon: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>' },
+  { key: 'upload', label: 'AI 분류',
+    icon: '<svg viewBox="0 0 24 24"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg>' },
+  { key: 'search', label: '포트폴리오 검색',
+    icon: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>' },
+];
+let lastSearch = 'search-ai';   // 포트폴리오 검색으로 넘어갈 때 마지막으로 쓴 검색 방식으로 연다
+function renderFlip(name) {
+  const at = FLIP.findIndex(f => f.key === name);
+  for (const [id, step] of [['flip-prev', FLIP.length - 1], ['flip-next', 1]]) {
+    const f = FLIP[(at + step) % FLIP.length], btn = $(id);
+    btn.dataset.go = f.key;
+    btn.querySelector('b').textContent = f.label;
+    btn.querySelector('.flip-ico').innerHTML = f.icon;
+    btn.setAttribute('aria-label', `${f.label} 화면으로`);
+  }
+}
+for (const id of ['flip-prev', 'flip-next']) {
+  $(id).addEventListener('click', () => {
+    const go = $(id).dataset.go;
+    document.body.dataset.slide = id === 'flip-next' ? 'next' : 'prev';
+    setView(go === 'search' ? lastSearch : go);
+    window.scrollTo(0, 0);
+    setTimeout(() => delete document.body.dataset.slide, 450);
+  });
+}
+
 // 화면만 바꾼다 (주소는 그대로)
 function showView(name) {
+  const [mode, title] = SEARCH_MODES[name] || ['', '상세검색'];
+  if (mode) { name = 'search'; lastSearch = 'search-' + mode; }
+  renderFlip(VIEWS[name] ? name : 'home');
+  $('view-search').dataset.mode = mode;
+  $('search-title').textContent = title;
+  $('to-search-kw').hidden = mode !== 'ai';   // AI 기반 검색 화면에서 키워드 기반 검색으로 (반대도)
+  $('to-search-ai').hidden = mode !== 'kw';
+  $('nav-search-ai').classList.toggle('on', mode === 'ai');
+  $('nav-search-kw').classList.toggle('on', mode === 'kw');
+  if (name === 'search') { $('nav-search').setAttribute('aria-expanded', 'true'); $('nav-search-sub').hidden = false; }
   for (const key in VIEWS) {
     const [view, link] = VIEWS[key], on = key === name;
     $(view).hidden = !on;
@@ -2944,7 +3336,9 @@ function setView(name) {
 function route() {
   let id = decodeURIComponent(location.hash.slice(1));
   if (id === 'calendar') { setTlMode('cal'); id = 'card-timeline'; }   // 예전 달력 주소는 타임라인 카드의 달력 보기로
-  if (Object.prototype.hasOwnProperty.call(VIEWS, id)) { showView(id); window.scrollTo(0, 0); return; }
+  if (Object.prototype.hasOwnProperty.call(VIEWS, id) || Object.prototype.hasOwnProperty.call(SEARCH_MODES, id)) {
+    showView(id); window.scrollTo(0, 0); return;
+  }
   const target = id ? $(id) : null;
   const name = Object.keys(VIEWS).find(key => target && $(VIEWS[key][0]).contains(target)) || 'home';
   showView(name);
@@ -3341,7 +3735,7 @@ function renderMeters() {
         FACETS.forEach(k => picked[k].clear());
         members.forEach(v => picked[key].add(v));   // 직업기초능력 영역이면 그 하위능력 전부
         renderFilters();
-        setView('search');
+        setView('search-kw');
         goTo('card-results');
         runSearch();
       });
@@ -3644,6 +4038,39 @@ showToday();
 renderPending();
 setTlMode(tlMode);
 route();
+
+// 시작 화면: 앱을 열 때마다(브라우저 탭마다 한 번) 먼저 보여 준다.
+// 주소에 #… 가 붙어 바로 어떤 화면으로 가는 경우와, 처음 실행 마법사에서 막 넘어온 경우는 건너뛴다
+(() => {
+  const intro = $('intro');
+  const fromSetup = new URLSearchParams(location.search).has('from-setup');
+  if (sessionStorage.getItem('introSeen') || location.hash || fromSetup) return;
+  intro.hidden = false;
+  $('intro-start').focus();
+  const leave = then => {
+    sessionStorage.setItem('introSeen', '1');
+    intro.classList.add('leave');
+    setTimeout(() => { intro.hidden = true; }, calm.matches ? 0 : 450);
+    then();
+  };
+  // 시작하기 → 고르는 창 (워크플로우 · AI 분류 · AI 검색)
+  // 포트폴리오 검색 → 한 번 더 고르는 창 (AI 기반 검색 · 키워드 기반 검색)
+  const steps = ['intro-hero', 'intro-pick', 'intro-find'];
+  const step = id => {
+    for (const s of steps) $(s).hidden = s !== id;
+    ($(id).querySelector('.pick') || $('intro-start')).focus();
+  };
+  $('intro-start').addEventListener('click', () => step('intro-pick'));
+  intro.querySelectorAll('[data-next]').forEach(b => b.addEventListener('click', () => step(b.dataset.next)));
+  intro.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', () => step(b.dataset.back)));
+  intro.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => leave(() => {
+    const go = b.dataset.go;
+    setView(go);
+    window.scrollTo(0, 0);
+    const first = go === 'search-ai' ? $('ai-q') : go === 'search-kw' ? $('card-search').querySelector('input, select') : null;
+    if (first) setTimeout(() => first.focus(), 50);
+  })));
+})();
 refresh();
 loadSchedules();
 </script>
@@ -3669,6 +4096,8 @@ def startup() -> None:
     except Exception as e:
         print(f"예전 기록의 직업기초능력을 채우지 못했습니다 (건너뜀): {e}")
     threading.Thread(target=alert_loop, daemon=True).start()   # 관심 프로그램 알림 (1분마다 확인)
+    resume_jobs()   # 지난번에 분류를 마치지 못한 기록이 있으면 이어서
+    warm_soon()     # 모델을 미리 메모리에 올려 둔다
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 #   ollama pull qwen3-embedding:0.6b    (의미 검색 · 분류 점수)
 pypdf>=4.0
 python-docx>=1.1
+python-pptx>=1.0
 # 명사 뽑기(형태소 분석). 없으면 간단한 규칙으로 대신한다
 kiwipiepy>=0.17
 # 웹 화면(app.py)

@@ -336,7 +336,7 @@ async function poll() {
 }
 $('go').addEventListener('click', async () => {
   if (!st) return;
-  if (st.ready) { location.href = '/'; return; }
+  if (st.ready) { location.href = '/?from-setup'; return; }
   const url = st.running ? '/api/setup/pull' : '/api/setup/install';
   $('go').disabled = true;
   const res = await fetch(url, { method: 'POST' });

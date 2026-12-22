@@ -2,7 +2,7 @@
 
 파일을 넣으면 **분야 키워드 3개 / 날짜 / 프로그램 내용**을 터미널에 출력합니다.
 
-- 문서(PDF, DOCX, TXT): 파서로 글자 추출
+- 문서(PDF, DOCX, PPTX, TXT): 파서로 글자 추출 (PPTX 는 슬라이드 글자·표·발표자 노트, 그림만 있으면 Qwen 이 그림 속 글자를 읽음)
 - 이미지(JPG, PNG 등) · 스캔 PDF: Qwen 이 이미지를 보고 글자를 받아 적음 (EasyOCR 을 설치했으면 Qwen 이 안 될 때 대신 씀)
 - 정리: Qwen (기본은 Ollama 로컬 `qwen3.5:4b`)이 문서를 읽고 활동을 한두 문장으로 요약한 뒤, 분야 키워드 3개와 활동 유형 · 핵심 역량 · 직업기초능력을 고릅니다.
   최종 분류는 'Qwen 요약을 단어 사전 + 의미 유사도로 잰 점수 55% + Qwen 이 고른 순위 45%' 로 정합니다.
@@ -52,6 +52,7 @@ python extract_keywords.py 포스터.jpg --json               # JSON으로 출�
 | `QWEN_MODEL` | `qwen3.5:4b` | 모델 이름 |
 | `QWEN` | `on` | `off` 면 Qwen 없이 단어 사전 방식만 사용 |
 | `QWEN_TIMEOUT` | `180` | Qwen 응답을 기다리는 최대 초 |
+| `KEEP_ALIVE` | `30m` | 모델을 쓴 뒤 Ollama 가 메모리에 붙들어 두는 시간 (앱을 켜거나 화면을 열 때 미리 올려 둠) |
 | `QWEN_API_KEY` | `ollama` | 클라우드 쓸 때만 실제 키 |
 | `EMBED_MODEL` | `qwen3-embedding:0.6b` | 임베딩 모델. `intfloat/multilingual-e5-small` 처럼 주면 sentence-transformers 로 돌림 (따로 설치) |
 | `OCR_LANGS` | `ko,en` | EasyOCR 언어 (EasyOCR 을 설치했을 때만) |

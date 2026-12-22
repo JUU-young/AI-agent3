@@ -17,6 +17,7 @@ for pkg in ("kiwipiepy", "kiwipiepy_model", "pypdfium2", "pypdfium2_raw"):
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hiddenimports += h
 datas += collect_data_files("docx")
+datas += collect_data_files("pptx")
 
 a = Analysis([str(ROOT / "launcher.py")], pathex=[str(ROOT)], binaries=binaries, datas=datas,
              hiddenimports=hiddenimports,
