@@ -1,0 +1,16 @@
+# AI(문서 분류 · 이미지 글자 읽기 · 의미 검색)는 전부 Ollama 가 맡는다. 파이썬 쪽은 가벼운 패키지만 필요하다.
+#   ollama pull qwen3.5:4b              (분류 · 요약 · 이미지 글자 읽기)
+#   ollama pull qwen3-embedding:0.6b    (의미 검색 · 분류 점수)
+pypdf>=4.0
+python-docx>=1.1
+# 명사 뽑기(형태소 분석). 없으면 간단한 규칙으로 대신한다
+kiwipiepy>=0.17
+# 웹 화면(app.py)
+flask>=3.0
+# 글자 없는 스캔 PDF 를 그림으로 바꿔 읽을 때, 큰 사진을 줄여서 보낼 때
+pypdfium2>=4.0
+pillow>=10.0
+
+# ── 아래는 선택 (PyTorch 를 같이 받아서 수 GB). Ollama 를 쓸 수 없는 환경에서만 ──
+# easyocr>=1.7                # Qwen 대신 이미지 글자 읽기
+# sentence-transformers>=3.0  # EMBED_MODEL=intfloat/multilingual-e5-small 로 쓸 때

@@ -1,0 +1,29 @@
+# GitHub 에서 윈도우 설치 파일을 대신 만들어 준다 (맥에서도 윈도우용을 만들 수 있게).
+# Actions 탭 → 'Windows 설치 파일 만들기' → Run workflow. 끝나면 Artifacts 에서 받는다.
+name: Windows 설치 파일 만들기
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 패키지 설치
+        run: pip install -r requirements.txt -r packaging/requirements-build.txt
+      - name: 프로그램 묶기 (PyInstaller)
+        run: pyinstaller packaging/ActivityRecord.spec --noconfirm --distpath dist --workpath build
+      - name: 설치 파일 만들기 (Inno Setup)
+        run: |
+          choco install innosetup --no-progress -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" packaging\installer.iss
+        env:
+          APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.1.0' }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ActivityRecord-Windows
+          path: dist/*.exe

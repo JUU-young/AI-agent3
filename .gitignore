@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+uploads/.tmp-*
+alerts.json
+alerts.tmp
+dist/
+build/
+.build-venv/
+server.json
+
+# 개인 기록 (각자 컴퓨터에만)
+activities.json
+settings.json
+schedules.json
+uploads/
