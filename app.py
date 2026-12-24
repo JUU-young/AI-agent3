@@ -55,7 +55,7 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 import extract_keywords as ek
 
 UPLOADS = ek.DATA_DIR / "uploads"
-ALLOWED = {".pdf", ".docx", ".pptx"} | ek.IMAGE_EXT | ek.TEXT_EXT
+ALLOWED = {".pdf", ".docx", ".pptx"} | ek.HWP_EXT | ek.IMAGE_EXT | ek.TEXT_EXT
 MAX_MB = 50
 MEMO_MAX = 2000  # 기록에 남기는 메모의 최대 글자 수
 # 상세검색에 체크박스로 보여 줄 분류 이름들 (extract_keywords.py 의 사전 순서 그대로).
@@ -71,6 +71,9 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 analyze_lock = threading.Lock()  # OCR·형태소 분석은 한 번에 하나씩
 db_lock = threading.Lock()       # activities.json 읽기·쓰기가 겹치지 않게
+
+import share   # 같은 네트워크에 공개 (켰을 때만 다른 컴퓨터가 들어올 수 있다)
+share.register(app)
 
 
 def safe_name(raw: str) -> str:
@@ -117,7 +120,7 @@ def read_file(name: str):
     if request.args.get("download"):
         # 저장: 형식에 상관없이 원본 파일을 같은 이름으로 내려받는다 (DOCX 도 글자가 아니라 DOCX 그대로)
         resp = send_from_directory(UPLOADS, name, as_attachment=True, download_name=name)
-    elif ext in (".docx", ".pptx") or ext in ek.TEXT_EXT:
+    elif ext in (".docx", ".pptx") or ext in ek.HWP_EXT or ext in ek.TEXT_EXT:
         # 브라우저가 바로 못 여는 DOCX 와, 인코딩이 제각각인 글 파일은 추출한 글자로 보여 준다
         try:
             text = ek.extract_text(UPLOADS / name)
@@ -191,6 +194,31 @@ def set_memo():
             target.pop("memo", None)
         ek.save(records)
     return jsonify(ok=True, memo=memo)
+
+
+TITLE_MAX = 100   # 기록 이름 최대 글자 수
+
+
+@app.post("/api/title")
+def set_title():
+    """이미 등록한 기록의 이름(제목)을 바꾼다. 바꾼 이름은 AI 분류가 끝나거나 다시 등록해도 그대로 남는다."""
+    data = request.get_json(silent=True)
+    name = data.get("file") if isinstance(data, dict) else None
+    title = data.get("title") if isinstance(data, dict) else None
+    if not isinstance(name, str) or not name or not isinstance(title, str):
+        return jsonify(error="이름을 바꿀 기록을 알 수 없습니다"), 400
+    title = " ".join(title.split())[:TITLE_MAX]
+    if not title:
+        return jsonify(error="이름을 비워 둘 수 없습니다"), 400
+    with db_lock:
+        records = ek.load()
+        target = next((it for it in records if it["file"] == name), None)
+        if target is None:
+            return jsonify(error="이미 지워진 기록입니다"), 404
+        target["title"] = title
+        target["renamed"] = True
+        ek.save(records)
+    return jsonify(ok=True, title=title)
 
 
 @app.post("/api/fav")
@@ -381,7 +409,7 @@ def read_upload(f, name: str) -> tuple[Path | None, str]:
         return None, "파일 이름을 알 수 없습니다"
     ext = Path(name).suffix.lower()
     if ext not in ALLOWED:
-        return None, f"지원하지 않는 형식입니다: {ext or name} (PDF, DOCX, PPTX, TXT, 이미지만 가능)"
+        return None, f"지원하지 않는 형식입니다: {ext or name} (PDF, DOCX, PPTX, HWP, HWPX, TXT, 이미지만 가능)"
     fd, tmp_path = tempfile.mkstemp(dir=UPLOADS, prefix=".tmp-", suffix=ext)
     os.close(fd)
     tmp = Path(tmp_path)
@@ -492,7 +520,7 @@ def find_apply(text: str) -> tuple[str | None, str | None]:
 def text_layer(path: Path) -> str:
     """원본 파일의 글자를 가볍게 읽는다 (예전 기록의 신청 기간을 채울 때 씀).
 
-    글자가 들어 있는 PDF · DOCX · PPTX · 글 파일만 읽는다. 스캔 PDF 와 이미지는 OCR 이 오래 걸려서 읽지 않는다.
+    글자가 들어 있는 PDF · DOCX · PPTX · 한글(HWP·HWPX) · 글 파일만 읽는다. 스캔 PDF 와 이미지는 OCR 이 오래 걸려서 읽지 않는다.
     """
     ext = path.suffix.lower()
     if ext in ek.IMAGE_EXT:
@@ -502,6 +530,8 @@ def text_layer(path: Path) -> str:
         return "\n".join((p.extract_text() or "") for p in PdfReader(str(path)).pages)
     if ext == ".pptx":
         return ek.extract_pptx(path, ocr=False)
+    if ext in ek.HWP_EXT:
+        return ek.extract_text(path, ocr=False)
     return ek.extract_text(path)
 
 
@@ -662,7 +692,7 @@ KEEP_FIELDS = ("types", "skills", "ncs", "checked", "ai_classes")   # 사람이 
 
 
 def carry_over(item: dict, olds: list[dict | None], memo: str = "") -> None:
-    """다시 등록하거나 분류가 끝나 기록을 바꿔 끼울 때, 사람이 남긴 것(메모 · 관심 · 직접 고른 분류)은 이어 받는다"""
+    """다시 등록하거나 분류가 끝나 기록을 바꿔 끼울 때, 사람이 남긴 것(메모 · 관심 · 바꾼 이름 · 직접 고른 분류)은 이어 받는다"""
     olds = [o for o in olds if o]
     if memo:
         item["memo"] = memo
@@ -672,6 +702,9 @@ def carry_over(item: dict, olds: list[dict | None], memo: str = "") -> None:
             item["memo"] = old_memo  # 메모 없이 다시 등록해도 전에 적어 둔 메모는 남긴다
     if any(o.get("fav") for o in olds):
         item["fav"] = True
+    renamed = next((o for o in olds if o.get("renamed") and o.get("title")), None)
+    if renamed:
+        item["title"], item["renamed"] = renamed["title"], True   # 사람이 바꾼 이름은 AI 가 정한 이름보다 앞선다
     checked = next((o for o in olds if o.get("checked")), None)
     if checked:
         item.update({k: checked[k] for k in KEEP_FIELDS if k in checked})
@@ -922,7 +955,7 @@ def alerts():
     """최근에 보낸 관심 알림들 (화면이 아직 못 본 것을 띄운다)"""
     with alert_lock:
         log = load_alerts()["log"]
-    return jsonify(alerts=log[-30:], native=sys.platform == "darwin")
+    return jsonify(alerts=log[-30:], native=sys.platform == "darwin" and share.is_local())   # 다른 컴퓨터는 자기 브라우저 알림
 
 
 @app.errorhandler(413)
@@ -944,7 +977,7 @@ PAGE = """<!doctype html>
     color-scheme: light;
     --primary: #4e73df; --primary-dark: #2e59d9;
     --ink: #3f414c; --text: #50525f; --muted: #686a78;   /* 글씨: 제목 · 본문 · 보조 (예전보다 한 단계 진하게) */
-    --line: #e3e6f0; --line-strong: #d1d3e2; --soft: #eaecf4; --page: #f8f9fc;
+    --line: #e3e6f0; --line-strong: #d1d3e2; --soft: #eaecf4; --page: #f8f9fc; --tint: #4e73df12;
     --ok: #13855c; --bad: #c8372a;
     --shadow: 0 .15rem 1.75rem 0 rgba(58, 59, 69, .15);
     /* 그래프 색: 값이 한 가지면 파랑 하나, 도넛은 색을 잘 구별하지 못해도 헷갈리지 않는 세 가지 + 회색 */
@@ -953,8 +986,17 @@ PAGE = """<!doctype html>
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }   /* 화면 읽기 프로그램에만 */
-  html { scroll-behavior: smooth; font-size: 110%; }   /* 글씨를 전체적으로 조금 크게 (rem 으로 적은 크기가 모두 함께 커진다) */
-  body { margin: 0; display: flex; min-height: 100vh; background: var(--page); color: var(--text);
+  html { scroll-behavior: smooth; font-size: 110%; }
+  /* 큰 글씨 시연 모드: 전체를 키우고, 작게 적힌 설명 · 날짜 · 버튼 글씨는 더 키운다 */
+  html.present { font-size: 128%; }
+  html.present :is(.plain, .sub, .more, .stat-label, .stat-note, .card-head h2 span, .toggle .when, .due, .busy,
+    #drop span, .kids i, .kids p, .la-when, .la-list .r, .la-demo, .meter-sub, .soon-what, .soon-title, .dday,
+    .viz-table, .tip, .seg button, .cal-legend, .examples, #ai-state, .ai-head, .fit, .ai-reason,
+    .ai-main .when, .ai-main .why, .ai-main p, .shead, .sbody, .top-right, .q input, .memo, #pending, #log,
+    .meter-top) { font-size: .95rem; }
+  html.present :is(.toggle .name, .la-q, .card-head h2) { font-size: 1.15rem; }
+  html.present .viz text { font-size: 16px; }   /* 글씨를 전체적으로 조금 크게 (rem 으로 적은 크기가 모두 함께 커진다) */
+  body { margin: 0; display: flex; min-height: 100vh; background: #fff; color: var(--text);
          font-family: "Site", "Apple SD Gothic Neo", "Malgun Gothic", -apple-system, "Segoe UI", sans-serif;
          font-size: 1rem; line-height: 1.5; font-weight: 800; }
   /* 사이트 전체 글꼴: 서울남산체 ExtraBold 하나로 통일. 굵기 범위를 100~900 으로 적어 두어서
@@ -975,29 +1017,29 @@ PAGE = """<!doctype html>
      미끄러져 들어오고 본문이 그만큼 옆으로 밀린다. 숨어 있는 동안에는 탭 키가 가지 않게 visibility 도 끈다 */
   /* 메뉴: 위쪽 줄의 메뉴 버튼을 누르면 위쪽 줄 바로 아래에서 아래로 펼쳐진다 (본문 위에 떠 있고, 본문을 밀지 않는다) */
   #side { position: fixed; z-index: 30; top: 4.375rem; left: 1rem; width: 15rem;
-          max-height: calc(100vh - 5.5rem); overflow-y: auto; color: #fff; visibility: hidden;
-          background: linear-gradient(180deg, #4e73df 10%, #224abe 100%);
-          border-radius: 0 0 .6rem .6rem; box-shadow: 0 .8rem 2rem rgba(34, 74, 190, .35);
+          max-height: calc(100vh - 5.5rem); overflow-y: auto; color: var(--ink); visibility: hidden;
+          background: #fff; border: 1px solid var(--line); border-top: 3px solid var(--primary);
+          border-radius: 0 0 .6rem .6rem; box-shadow: 0 .8rem 2rem rgba(58, 59, 69, .16);
           clip-path: inset(0 0 100% 0); transform: translateY(-.75rem);
           transition: clip-path .4s cubic-bezier(.22, .61, .36, 1), transform .4s cubic-bezier(.22, .61, .36, 1),
                       visibility 0s .4s; }
   body.menu #side { visibility: visible; clip-path: inset(0 0 0 0); transform: none;
                     transition: clip-path .4s cubic-bezier(.22, .61, .36, 1), transform .4s cubic-bezier(.22, .61, .36, 1),
                                 visibility 0s; }
-  #side :focus-visible { outline-color: #fff; outline-offset: -2px; }
-  .side-in { position: sticky; top: 0; padding-bottom: 1rem; }
+  #side :focus-visible { outline-color: var(--primary); outline-offset: -2px; }
+  .side-in { position: sticky; top: 0; padding: 0 .5rem 1rem; }
   .brand { display: flex; align-items: center; justify-content: center; gap: .6rem; height: 4.375rem; padding: 0 1rem;
-           color: #fff; text-decoration: none; font-size: 1.3rem; font-weight: 800; letter-spacing: .05rem; }
+           color: var(--primary); text-decoration: none; font-size: 1.3rem; font-weight: 800; letter-spacing: .05rem; }
   .brand .i { font-size: 2rem; transform: rotate(-12deg); }
-  #side hr { margin: 0 1rem 1rem; border: 0; border-top: 1px solid rgba(255, 255, 255, .15); }
+  #side hr { margin: 0 1rem 1rem; border: 0; border-top: 1px solid var(--line); }
   #side hr.tight { margin-bottom: 0; }
-  .side-head { padding: 0 1rem; margin-bottom: .15rem; font-size: .82rem; font-weight: 800; color: rgba(255, 255, 255, .78); }
+  .side-head { padding: 0 1rem; margin-bottom: .15rem; font-size: .82rem; font-weight: 800; color: var(--muted); }
   .nav-link { display: flex; align-items: center; gap: .6rem; width: 100%; padding: .75rem 1rem; cursor: pointer;
-              color: rgba(255, 255, 255, .93); font-size: 1rem; text-align: left; text-decoration: none;
-              background: none; border: 0; }
-  .nav-link .i { font-size: 1.2rem; color: rgba(255, 255, 255, .6); }
-  .nav-link:hover:not(:disabled), .nav-link.on { color: #fff; }
-  .nav-link:hover:not(:disabled) .i, .nav-link.on .i { color: #fff; }
+              color: var(--text); font-size: 1rem; text-align: left; text-decoration: none;
+              background: none; border: 0; border-radius: .4rem; }
+  .nav-link .i { font-size: 1.2rem; color: #9aa6d6; }
+  .nav-link:hover:not(:disabled), .nav-link.on { color: var(--primary); background: var(--tint); }
+  .nav-link:hover:not(:disabled) .i, .nav-link.on .i { color: var(--primary); }
   .nav-link.on { font-weight: 700; }
   /* 상세 AI 검색: 누르면 아래로 하위 메뉴(AI 기반 검색 · 키워드 기반 검색)가 펼쳐진다 */
   .nav-parent { font: inherit; text-align: left; background: none; border: 0; }
@@ -1009,8 +1051,8 @@ PAGE = """<!doctype html>
   .nav-link:disabled { opacity: .5; cursor: default; }
   .side-foot { display: flex; justify-content: center; }
   #side-toggle { display: grid; place-items: center; width: 2.5rem; height: 2.5rem; cursor: pointer;
-                 color: rgba(255, 255, 255, .75); background: rgba(255, 255, 255, .2); border: 0; border-radius: 50%; }
-  #side-toggle:hover { background: rgba(255, 255, 255, .3); }
+                 color: var(--primary); background: var(--tint); border: 0; border-radius: 50%; }
+  #side-toggle:hover { background: #4e73df26; }
   @media (max-width: 575px) { #side { left: .5rem; right: .5rem; width: auto; } }
 
   /* ── 위쪽 줄과 본문 틀 ── */
@@ -1050,14 +1092,14 @@ PAGE = """<!doctype html>
                margin-bottom: 1.5rem; }
   h1 { margin: 0; font-size: 1.75rem; font-weight: 400; line-height: 1.2; color: var(--ink); }
   .foot { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; display: grid; justify-items: center; gap: .55rem;
-          padding: 1.4rem 1rem 1.5rem; text-align: center; font-size: .9rem; color: #fff; background: #858585;
-          box-shadow: 0 -.4rem 1.5rem rgba(0, 0, 0, .15); transform: translateY(100%); visibility: hidden;
+          padding: 1.4rem 1rem 1.5rem; text-align: center; font-size: .9rem; color: var(--text); background: #fff;
+          border-top: 3px solid var(--primary); box-shadow: 0 -.4rem 1.5rem rgba(58, 59, 69, .12); transform: translateY(100%); visibility: hidden;
           transition: transform .45s cubic-bezier(.22, .61, .36, 1), visibility 0s .45s; }
   .foot.show, .foot:focus-within { transform: none; visibility: visible; transition-delay: 0s; }
   .foot p { margin: 0; }
   .foot-name { font-size: 1.05rem; }
   .foot-links { display: flex; flex-wrap: wrap; justify-content: center; gap: .4rem 1.4rem; margin: .2rem 0; font-size: 1.05rem; }
-  .foot-links a { color: #fff; text-decoration: none; border-bottom: 1px dotted rgba(255, 255, 255, .8); }
+  .foot-links a { color: var(--primary); text-decoration: none; border-bottom: 1px dotted var(--primary); }
   .foot-links a:hover, .foot-links a:focus-visible { border-bottom-style: solid; }
   /* 마우스가 없는 화면(휴대폰 · 태블릿): 숨기지 않고 페이지 맨 아래에 둔다 */
   @media (hover: none) { .foot { position: static; transform: none; visibility: visible; margin-top: 1.5rem; } }
@@ -1088,6 +1130,22 @@ PAGE = """<!doctype html>
     .c4, .c8 { grid-column: span 12; }
   }
   @media (max-width: 991px) { .c6 { grid-column: span 12; } }
+  /* 홈 둘째 줄(활동 유형 · 핵심 역량 · 최근 AI 검색): 조금 좁으면 앞의 둘만 나란히, 더 좁으면 한 줄에 하나 */
+  @media (max-width: 1199px) { .d3 { grid-column: span 6; } .d3.last-ask { grid-column: span 12; } }
+  @media (max-width: 991px) { .d3 { grid-column: span 12; } }
+  /* 최근 AI 검색: 마지막으로 물어본 질문과 AI가 고른 활동 */
+  .la-q { margin: 0 0 .35rem; font-size: 1.02rem; font-weight: 800; color: var(--ink); word-break: keep-all; }
+  .la-when { margin: 0 0 .8rem; font-size: .8rem; color: var(--muted); }
+  .la-demo { display: inline-block; margin-left: .35rem; padding: 0 .45rem; font-size: .72rem; color: #8a5a00;
+             background: #fff4d6; border-radius: 99px; }
+  .la-list { margin: .6rem 0 .9rem; padding: 0; list-style: none; }
+  .la-list li { display: grid; grid-template-columns: 3.2rem 1fr; gap: .1rem .6rem; padding: .55rem 0;
+                border-top: 1px solid var(--line); }
+  .la-list b { grid-row: span 2; align-self: center; font-size: 1.05rem; color: var(--primary); }
+  .la-list .t { font-weight: 800; word-break: keep-all; }
+  .la-list .r { font-size: .82rem; color: var(--text); word-break: keep-all; }
+  .la-empty { margin: 0 0 1rem; color: var(--text); word-break: keep-all; }
+  #card-last-ask.coached { outline: 3px solid #4e73df80; outline-offset: 3px; }
   @media (max-width: 575px) {
     .c3 { grid-column: span 12; }
     .page, .topbar { padding-left: 1rem; padding-right: 1rem; }
@@ -1230,7 +1288,6 @@ PAGE = """<!doctype html>
   .memo textarea, .memo-box textarea, .period input {
     color: var(--text); background: #fff; border: 1px solid var(--line-strong); border-radius: .35rem; }
   .memo textarea, .memo-box textarea { display: block; width: 100%; padding: 8px 10px; line-height: 1.5; resize: vertical; }
-  .opt { display: inline-flex; align-items: center; gap: 6px; font-size: .9rem; cursor: pointer; }
   #register { padding: .45rem 1.5rem; font-weight: 700; }
 
   #log { list-style: none; margin: 12px 0 0; padding: 0; font-size: .9rem; }
@@ -1240,7 +1297,6 @@ PAGE = """<!doctype html>
   #log .soon-note { color: var(--primary-dark); }   /* 등록 직후 알려 주는 다가오는 날짜 */
   #log .deep { padding-left: 1.2em; }   /* 여러 건으로 나눴을 때 기록마다의 날짜 줄 */
   #log li:not(.err) { display: none; }   /* 등록 진행 · 완료 글은 빼고, 실패했을 때만 알린다 */
-  .opt select { padding: 3px 6px; border: 1px solid var(--line-strong); border-radius: .35rem; font: inherit; color: var(--text); background: #fff; }
 
   /* ── 상세검색: 왼쪽에 항목 이름, 오른쪽에 날짜 칸이나 체크박스들 ── */
   .srow { display: flex; border-bottom: 1px solid var(--line); }
@@ -1301,6 +1357,10 @@ PAGE = """<!doctype html>
   .row { position: relative; z-index: 1; display: flex; align-items: center; gap: 6px; margin-right: 44px;
          background: #fff; border: 1px solid var(--line); border-radius: .35rem; transition: border-color .3s ease; }
   .row:hover, .row:focus-within, .rec.open .row { border-color: var(--primary); }
+  .ren-form { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6px 10px; }
+  .ren-form input { flex: 1; min-width: 0; padding: 8px 10px; font: inherit; font-size: 1.05rem;
+    border: 1px solid var(--line, #d0d5dd); border-radius: .35rem; }
+  .ren-form input:focus { outline: 2px solid #4f6bed; outline-offset: 0; }
   .toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 8px 10px;
             color: var(--ink); text-align: left; cursor: pointer;
             background: none; border: 0; border-radius: .35rem; }
@@ -1364,6 +1424,30 @@ PAGE = """<!doctype html>
   .cal-chip.open { background: #e8f0fe; color: var(--primary-dark); }
   .cal-more { padding: 0 6px; font-size: .72rem; color: var(--muted); }
   @media (max-width: 700px) { .cal-bar, .cal-chip { font-size: .68rem; padding: 0 3px; } }
+  #share-dlg { width: min(30rem, calc(100vw - 2rem)); padding: 0; border: 0; border-radius: .5rem; box-shadow: var(--shadow); }
+  #share-dlg::backdrop { background: rgba(40, 42, 54, .35); }
+  #share-form { display: grid; gap: .75rem; padding: 1.25rem; }
+  #share-form h2 { margin: 0; font-size: 1.05rem; color: var(--primary); }
+  .share-note { margin: 0; font-size: .85rem; line-height: 1.55; word-break: keep-all; }
+  .share-sw { display: flex; align-items: center; gap: .5rem; font-size: .95rem; color: var(--ink); cursor: pointer; }
+  .share-sw input { width: 1.1rem; height: 1.1rem; }
+  .share-sw:has(input:disabled) { opacity: .5; cursor: default; }
+  #share-where { display: grid; justify-items: center; gap: .5rem; padding: 1rem; border: 1px solid var(--line); border-radius: .5rem; }
+  #share-qr svg { display: block; width: 11rem; height: 11rem; }
+  #share-url { display: grid; gap: .2rem; text-align: center; }
+  #share-url b { font-size: 1.15rem; color: var(--ink); user-select: all; word-break: break-all; }
+  #share-url span { font-size: .8rem; color: var(--muted); }
+  #share-err { margin: 0; color: var(--bad); font-size: .85rem; }
+  #share-err:empty { display: none; }
+  #share-form .acts { display: flex; }
+  #share-form .acts .gap { flex: 1; }
+  .share-badge { margin-left: auto; padding: 0 .5rem; font-size: .72rem; border-radius: 99px; color: var(--muted); background: var(--soft); }
+  .share-badge.on { color: #fff; background: var(--ok); }
+  /* 다른 컴퓨터에서 보기 전용으로 들어왔을 때: 고치는 버튼을 숨기고 위에 알림 띠를 둔다 */
+  body.viewonly :is(#drop, #pending, #note, .memo, #card-upload .actions, .del, .ren, .memo-box button, .cls-row button,
+                    .fav, #cal-add) { display: none !important; }
+  body.viewonly #card-upload .card-body::before { content: '보기 전용으로 접속했어요. 파일 등록과 수정은 앱을 켠 컴퓨터에서만 할 수 있어요.';
+                    display: block; font-size: .9rem; line-height: 1.55; word-break: keep-all; }
   #sched-dlg { width: min(28rem, calc(100vw - 2rem)); padding: 0; border: 0; border-radius: .5rem; box-shadow: var(--shadow); }
   #sched-dlg::backdrop { background: rgba(40, 42, 54, .35); }
   #sched-form { display: grid; gap: .7rem; padding: 1.25rem; }
@@ -1408,6 +1492,13 @@ PAGE = """<!doctype html>
   #intro.leave { opacity: 0; transform: translateY(-2rem); pointer-events: none; }
   .intro-top { display: flex; align-items: center; height: 4.375rem; padding: 0 2rem; border-bottom: 1px solid var(--line); }
   .intro-top img { height: 2.3rem; width: auto; }
+  /* 시작 화면 오른쪽 위: 사용법 안내를 처음부터 다시 본다 */
+  .tour-btn { display: flex; align-items: center; gap: .4rem; margin-left: auto; padding: .55rem 1rem; font: inherit;
+              font-size: .95rem; color: var(--primary); background: #fff; border: 2px solid var(--primary);
+              border-radius: 99px; cursor: pointer; transition: background-color .15s ease, color .15s ease; }
+  .tour-btn:hover, .tour-btn:focus-visible { color: #fff; background: var(--primary); }
+  .tour-btn .i { width: 1.2rem; height: 1.2rem; fill: none; stroke: currentColor; stroke-width: 2;
+                 stroke-linecap: round; stroke-linejoin: round; }
   .intro-main { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
                 gap: 1.6rem; padding: 2rem 1.25rem 6rem; text-align: center; }
   .intro-main h1 { margin: 0; font-size: clamp(2rem, 5.2vw, 4.2rem); line-height: 1.3; color: #1f2233;
@@ -1422,6 +1513,74 @@ PAGE = """<!doctype html>
   .intro-go { color: #fff; background: var(--primary); border: 2px solid var(--primary); }
   .intro-go:hover { background: var(--primary-dark); border-color: var(--primary-dark); }
   #intro [hidden] { display: none; }
+  /* 처음 쓰는 사람에게 보여 주는 사용법 안내: 누를 버튼에 퍼지는 테두리 + 아래 말풍선 */
+  .intro-acts { position: relative; flex-direction: column; align-items: center; }
+  .intro-go.coached, .pick.coached { position: relative; animation: coach-ring 1.8s ease-out infinite; }
+  .pick.coached { border-color: var(--primary); background: #4e73df12; }
+  /* 고르는 창: 말풍선 줄을 카드 세 칸과 똑같이 나눠, 가리키는 카드 바로 아래에 말풍선을 둔다 */
+  .coach-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.1rem; width: min(60rem, 100%);
+               padding: 0 calc(1.6rem + 3px); margin-top: -.4rem; }
+  .coach-row:not(:has(.coach:not([hidden]))) { display: none; }
+  .coach-row .coach { max-width: none; margin-top: 0; }
+  #coach-pick { grid-column: 2; }
+  #coach-flow { grid-column: 1; }
+  #coach-find { grid-column: 3; }
+  .coach-row.two { grid-template-columns: repeat(2, minmax(0, 1fr)); width: min(48rem, 100%); }
+  #coach-ai { grid-column: 1; }
+  @media (max-width: 720px) { .coach-row { grid-template-columns: 1fr; padding: 0; }
+                              .coach-row.two { grid-template-columns: 1fr; }
+                              #coach-pick, #coach-find, #coach-ai, #coach-flow { grid-column: 1; } .coach-row .coach::before { display: none; } }
+  /* 파일 등록 화면: 끌어다 놓는 칸에 퍼지는 테두리, 바로 아래 말풍선 (3단계 → 기다리기 → 끝) */
+  #drop.coached { border-color: var(--primary); background: #4e73df14; animation: coach-ring 1.8s ease-out infinite; }
+  .coach-up { max-width: none; margin: 1rem 0 .4rem; }
+  .coach-reg { max-width: none; margin: 1rem 0 0; }
+  #coach-reg::before { left: 3.6rem; }   /* 왼쪽의 등록 버튼을 가리킨다 */
+  #register.coached { position: relative; animation: coach-ring 1.8s ease-out infinite; }
+  /* AI 기반 검색 화면: 프롬프트 칸에 퍼지는 테두리, '분류하기' 아래 말풍선 · 결과를 가리키는 말풍선 */
+  #ai-q.coached { border-color: var(--primary); animation: coach-ring 1.8s ease-out infinite; }
+  #to-search-kw.coached { position: relative; animation: coach-ring 1.8s ease-out infinite; }
+  #card-search.coached { outline: 3px solid #4e73df80; outline-offset: 3px; }
+  #coach-ask { max-width: 40rem; margin: 1rem 0 0; }
+  #coach-ask::before { left: 3.6rem; }
+  #coach-ask.wait::after { content: ''; position: absolute; top: 1.05rem; right: 1.1rem; width: .8rem; height: .8rem;
+                           border: 2px solid #a9b8ef; border-right-color: transparent; border-radius: 50%;
+                           animation: spin .8s linear infinite; }
+  /* 7단계: 결과를 가리지 않게 화면 오른쪽에서 미끄러져 나오는 말풍선. 그동안 본문은 오른쪽을 비워 둔다 */
+  #coach-res { position: fixed; top: 6rem; right: 1.5rem; z-index: 30; width: min(19rem, calc(100vw - 3rem));
+               max-width: none; max-height: calc(100vh - 11rem); margin: 0; overflow: auto;
+               animation: coach-side .45s cubic-bezier(.22, 1, .36, 1) both; }
+  #coach-res::before { top: 2.2rem; left: -.5rem; }   /* 왼쪽(결과 쪽)을 가리킨다 */
+  @keyframes coach-side { from { opacity: 0; transform: translateX(3rem); } to { opacity: 1; transform: none; } }
+  .page { transition: padding-right .45s cubic-bezier(.22, 1, .36, 1); }
+  body.coach-side .page { padding-right: 22rem; }
+  @media (max-width: 900px) {   /* 좁은 화면: 오른쪽에 둘 자리가 없으니 결과 위에 둔다 */
+    #coach-res { position: static; width: auto; max-height: none; margin: 1rem 0 1.2rem; overflow: visible; }
+    #coach-res::before { top: auto; bottom: -.5rem; left: 3.6rem; }
+    body.coach-side .page { padding-right: 1rem; }
+  }
+  @media (prefers-reduced-motion: reduce) { #coach-res { animation: none; } .page { transition: none; } }
+  .coach ul { margin: .45rem 0 0; padding-left: 1.1rem; font-size: .9rem; line-height: 1.6; }
+  .coach-up.wait::after { content: ''; position: absolute; top: 1.05rem; right: 1.1rem; width: .8rem; height: .8rem;
+                          border: 2px solid #a9b8ef; border-right-color: transparent; border-radius: 50%;
+                          animation: spin .8s linear infinite; }
+  .coach-next { display: inline-block; margin-top: .7rem; padding: .55rem 1rem; font: inherit; font-size: .95rem;
+                color: #1f2233; background: #fff; border: 0; border-radius: .5rem; cursor: pointer; }
+  .coach-next:hover { background: #dfe6fb; }
+  @media (prefers-reduced-motion: reduce) { #drop.coached, #register.coached, #ai-q.coached { animation: none; } }
+  @keyframes coach-ring { 0% { box-shadow: 0 0 0 0 rgba(78, 115, 223, .55); }
+                          70%, 100% { box-shadow: 0 0 0 1.1rem rgba(78, 115, 223, 0); } }
+  .coach { position: relative; max-width: 22rem; margin-top: 1.1rem; padding: 1rem 1.2rem .8rem; text-align: left;
+           color: #fff; background: #1f2233; border-radius: .8rem; box-shadow: 0 .6rem 1.6rem rgba(0, 0, 0, .18);
+           animation: intro-up .5s .5s ease both; word-break: keep-all; }
+  .coach::before { content: ''; position: absolute; top: -.5rem; left: 50%; width: 1rem; height: 1rem;
+                   background: #1f2233; transform: translateX(-50%) rotate(45deg); }
+  .coach-step { display: block; margin-bottom: .3rem; font-size: .78rem; color: #a9b8ef; }
+  .coach b { display: block; margin-bottom: .25rem; font-size: 1.1rem; }
+  .coach span:not(.coach-step) { display: block; font-size: .93rem; line-height: 1.55; }
+  .coach .coach-skip { min-width: 0; display: block; margin: .5rem 0 0 auto; padding: .2rem .4rem; font: inherit; font-size: .8rem;
+                color: #c5cbe0; background: none; border: 0; text-decoration: underline; cursor: pointer; }
+  .coach .coach-skip:hover { color: #fff; transform: none; }
+  @media (prefers-reduced-motion: reduce) { .intro-go.coached, .pick.coached { animation: none; outline: 3px solid #4e73df80; outline-offset: 4px; } }
   #intro-pick h2 { margin: 0; font-size: clamp(1.6rem, 3.4vw, 2.6rem); color: #1f2233; animation: intro-up .5s ease both; }
   .pick-box { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.1rem; width: min(60rem, 100%);
               padding: 1.6rem; border: 3px solid #1f2233; border-radius: .9rem; background: #fff;
@@ -1493,29 +1652,51 @@ PAGE = """<!doctype html>
                background: #4e73df1f; color: var(--primary-dark); font-size: .85rem; }
 
   /* ── 화면 두 개: 홈(대시보드 · 타임라인)과 상세검색. 바뀔 때 살짝 떠오르며 나타난다 ── */
-  .view:not([hidden]) { animation: view-in .35s ease both; }
+  .view:not([hidden]) { animation: view-in .5s cubic-bezier(.22, 1, .36, 1) both; }
   .view { padding-bottom: 6rem; }   /* 양쪽 아래 이동 버튼에 내용이 가리지 않게 */
-  /* 양쪽 이동 버튼으로 넘어갈 때는 그쪽 방향에서 미끄러져 들어온다 */
-  body[data-slide="next"] .view:not([hidden]) { animation: view-next .4s ease both; }
-  body[data-slide="prev"] .view:not([hidden]) { animation: view-prev .4s ease both; }
-  @keyframes view-next { from { opacity: 0; transform: translateX(3rem); } to { opacity: 1; transform: none; } }
-  @keyframes view-prev { from { opacity: 0; transform: translateX(-3rem); } to { opacity: 1; transform: none; } }
-  .flip { position: fixed; bottom: 2.5rem; z-index: 35; display: flex; align-items: center; gap: .7rem;
-          padding: .85rem 1.15rem; font: inherit; color: #1f2233; background: #fff; border: 2px solid #1f2233;
-          border-radius: .8rem; box-shadow: 0 .4rem 1.2rem rgba(0, 0, 0, .12); cursor: pointer;
-          transition: transform .15s ease, border-color .15s ease, color .15s ease; }
+  /* 양쪽 이동 버튼으로 넘어갈 때: 지금 화면이 반대쪽으로 살며시 빠지고, 새 화면이 그쪽 방향에서 감속하며 들어온다 */
+  body[data-slide="next"] .view:not([hidden]) { animation: view-next .55s cubic-bezier(.22, 1, .36, 1) both; }
+  body[data-slide="prev"] .view:not([hidden]) { animation: view-prev .55s cubic-bezier(.22, 1, .36, 1) both; }
+  .view.leave-next { animation: leave-next .2s cubic-bezier(.55, 0, .75, .4) both !important; pointer-events: none; }
+  .view.leave-prev { animation: leave-prev .2s cubic-bezier(.55, 0, .75, .4) both !important; pointer-events: none; }
+  @keyframes view-next { from { opacity: 0; transform: translateX(2.5rem); } to { opacity: 1; transform: none; } }
+  @keyframes view-prev { from { opacity: 0; transform: translateX(-2.5rem); } to { opacity: 1; transform: none; } }
+  @keyframes leave-next { to { opacity: 0; transform: translateX(-1.5rem); } }
+  @keyframes leave-prev { to { opacity: 0; transform: translateX(1.5rem); } }
+  @media (prefers-reduced-motion: reduce) { .view, .view[class*="leave"] { animation: none !important; } }
+  /* 화면 이동 버튼: 평소에는 화살표 · 아이콘만 있는 작은 단추, 마우스를 올리면 커지며 화면 이름이 펼쳐진다 */
+  .flip { position: fixed; bottom: 2.5rem; z-index: 35; display: flex; align-items: center; gap: .35rem;
+          padding: .45rem .6rem; font: inherit; color: #1f2233; background: #fff; border: 2px solid #1f2233;
+          border-radius: .8rem; box-shadow: 0 .3rem .9rem rgba(0, 0, 0, .1); cursor: pointer; opacity: .85;
+          transition: padding .25s ease, gap .25s ease, opacity .2s ease, border-color .2s ease, color .2s ease,
+                      box-shadow .25s ease; }
   .flip.prev { left: 1.5rem; text-align: left; }
   .flip.next { right: 1.5rem; text-align: right; }
-  .flip:hover, .flip:focus-visible { color: var(--primary); border-color: var(--primary); }
-  .flip.prev:hover { transform: translateX(-3px); }
-  .flip.next:hover { transform: translateX(3px); }
-  .flip .arr { font-size: 1.2rem; color: var(--primary); }
-  .flip-ico svg { display: block; width: 1.7rem; height: 1.7rem; fill: none; stroke: var(--primary); stroke-width: 2;
-                  stroke-linecap: round; stroke-linejoin: round; }
-  .flip small { display: block; font-size: .72rem; color: var(--text); }
+  .flip .arr { font-size: 1rem; color: var(--primary); transition: font-size .25s ease; }
+  .flip-ico svg { display: block; width: 1.3rem; height: 1.3rem; fill: none; stroke: var(--primary); stroke-width: 2;
+                  stroke-linecap: round; stroke-linejoin: round; transition: width .25s ease, height .25s ease; }
+  .flip-txt { max-width: 0; overflow: hidden; opacity: 0; transition: max-width .3s ease, opacity .2s ease; }
+  .flip small { display: block; font-size: .72rem; color: var(--text); white-space: nowrap; }
   .flip b { font-size: 1.05rem; white-space: nowrap; }
-  @media (max-width: 575px) { .flip { bottom: 1rem; padding: .55rem .75rem; } .flip small, .flip-ico { display: none; } }
-  @keyframes view-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .flip:hover, .flip:focus-visible { gap: .7rem; padding: .85rem 1.15rem; opacity: 1; color: var(--primary);
+                                     border-color: var(--primary); box-shadow: 0 .5rem 1.4rem rgba(0, 0, 0, .16); }
+  .flip:hover .arr, .flip:focus-visible .arr { font-size: 1.2rem; }
+  .flip:hover .flip-ico svg, .flip:focus-visible .flip-ico svg { width: 1.7rem; height: 1.7rem; }
+  .flip:hover .flip-txt, .flip:focus-visible .flip-txt { max-width: 12rem; opacity: 1; }
+  @media (max-width: 575px) { .flip { bottom: 1rem; } }
+  @media (prefers-reduced-motion: reduce) { .flip, .flip * { transition: none; } }
+  /* 등록 뒤 'AI 기반 포트폴리오 분류 중' 안내 */
+  .ai-status { display: flex; align-items: center; gap: .55rem; margin: .9rem 0 0; padding: .7rem .9rem; font-size: .92rem;
+               font-weight: 800; border-radius: .6rem; animation: intro-up .35s ease both; }
+  .ai-status[hidden] { display: none; }
+  .ai-status.run { color: #8a5a00; background: #fff4d6; }
+  .ai-status.run::before { content: ''; flex: none; width: .8rem; height: .8rem; border: 2px solid currentColor;
+                           border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
+  .ai-status.done { color: var(--ok); background: #e7f7ef; }
+  .ai-status span { word-break: keep-all; }
+  .ai-status b { display: block; }
+  .ai-status small { display: block; margin-top: .15rem; font-size: .8rem; font-weight: 700; opacity: .85; }
+  @keyframes view-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 
   /* ── AI 분류기: 프롬프트 칸, 판단 과정(단계마다 한 줄), 연관성 높은 활동 ── */
   #ai-q { display: block; width: 100%; padding: 10px 12px; font: inherit; font-size: .95rem; line-height: 1.5;
@@ -1537,6 +1718,16 @@ PAGE = """<!doctype html>
   .ai-results li { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr) auto; align-items: center; gap: 4px 16px;
                    padding: 12px 0; border-top: 1px solid var(--line); }
   .ai-results li.below { opacity: .6; }
+  .ai-acts { display: grid; gap: 6px; justify-items: stretch; }
+  .pull-btn { justify-content: center; }
+  .pull-btn.coached { animation: coach-ring 1.8s ease-out infinite; }
+  .pull { grid-column: 1 / -1; margin-top: 6px; padding: 12px 14px; border: 1px solid var(--line-strong); border-left: 4px solid var(--primary);
+          border-radius: .4rem; background: var(--page); animation: pull-in .35s ease both; }
+  .pull b { display: block; margin-bottom: 6px; color: var(--primary); }
+  .pull pre { margin: 0 0 8px; font: inherit; font-size: .88rem; line-height: 1.6; white-space: pre-wrap; word-break: keep-all; color: var(--ink); }
+  html.present .pull pre { font-size: .95rem; }
+  @keyframes pull-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .pull, .pull-btn.coached { animation: none; } }
   .ai-score b { display: block; font-size: 1.15rem; font-weight: 800; color: var(--ink); }
   .ai-score .meter-bar { margin-top: 4px; }
   .ai-main .name { display: block; font-weight: 800; color: var(--ink); overflow-wrap: anywhere; }
@@ -1594,6 +1785,26 @@ PAGE = """<!doctype html>
       <span>활동 타임라인 · 달력</span>
     </a>
     <hr>
+    <div class="side-head">시연</div>
+    <button type="button" class="nav-link nav-parent" id="nav-demo" aria-expanded="false" aria-controls="nav-demo-sub">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M12 16v4M8 20h8M10 8.5l4 1.5-4 1.5z"/></svg>
+      <span>시연용 화면</span>
+      <svg class="i caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+    </button>
+    <div class="nav-sub" id="nav-demo-sub" hidden>
+      <a class="nav-link demo-go" href="#upload"><span>① 파일 등록</span></a>
+      <a class="nav-link demo-go" href="#search-ai"><span>② AI 기반 검색</span></a>
+      <a class="nav-link demo-go" href="#page-top"><span>③ 워크플로우 (홈)</span></a>
+      <button type="button" class="nav-link" id="present-toggle" aria-pressed="false"><span>큰 글씨 시연 모드: 꺼짐</span></button>
+    </div>
+    <hr>
+    <div class="side-head">공유</div>
+    <button type="button" class="nav-link" id="nav-share">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8 15.5a5.5 5.5 0 0 1 8 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/><path d="M2 9.5a14.5 14.5 0 0 1 20 0"/></svg>
+      <span>같은 네트워크에 공개</span>
+      <span class="share-badge" id="share-badge">꺼짐</span>
+    </button>
+    <hr>
     <div class="side-head">내보내기</div>
     <button type="button" class="nav-link" id="side-save" disabled>
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>
@@ -1613,7 +1824,7 @@ PAGE = """<!doctype html>
     <button type="button" id="menu-btn" aria-label="메뉴 열기" aria-expanded="false" aria-controls="side">
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
     </button>
-    <a class="knu-logo" href="#" aria-label="강원대학교 · 홈 화면으로">
+    <a class="knu-logo" href="#" aria-label="강원대학교 · 메인 화면으로">
       <img src="/static/knu-logo.png" alt="강원대학교 KANGWON NATIONAL UNIVERSITY" width="277" height="58">
     </a>
     <button type="button" id="bell" aria-label="다가오는 일정 보기">
@@ -1673,7 +1884,31 @@ PAGE = """<!doctype html>
       </div>
     </section>
 
-    <!-- 그래프 두 개 -->
+    <!-- 활동 유형 · 핵심 역량: 처음 보이는 화면에 -->
+    <div class="grid">
+      <section class="card c4 d3" aria-labelledby="h-m-types">
+        <div class="card-head"><h2 id="h-m-types">활동 유형</h2></div>
+        <div class="card-body">
+          <p class="sub">전체 기록 가운데 그 유형이 붙은 기록 수 (한 기록에 여러 유형이 붙을 수 있습니다)</p>
+          <ul class="meters" id="m-types"></ul>
+          <p class="more" id="m-types-more"></p>
+        </div>
+      </section>
+      <section class="card c4 d3" aria-labelledby="h-m-skills">
+        <div class="card-head"><h2 id="h-m-skills">핵심 역량</h2></div>
+        <div class="card-body">
+          <p class="sub">전체 기록 가운데 그 역량이 붙은 기록 수</p>
+          <ul class="meters" id="m-skills"></ul>
+          <p class="more" id="m-skills-more"></p>
+        </div>
+      </section>
+      <section class="card c4 d3 last-ask" id="card-last-ask" aria-labelledby="h-last-ask">
+        <div class="card-head"><h2 id="h-last-ask">최근 AI 검색</h2></div>
+        <div class="card-body" id="last-ask"></div>
+      </section>
+    </div>
+
+    <!-- 그래프 두 개: 아래로 내리면 보인다 -->
     <div class="grid">
       <section class="card c8" aria-labelledby="h-trend">
         <div class="card-head">
@@ -1702,25 +1937,9 @@ PAGE = """<!doctype html>
       </section>
     </div>
 
-    <!-- 분류별 막대와 다가오는 일정 -->
+    <!-- 직업기초능력과 다가오는 일정 -->
     <div class="grid">
       <div class="stack c6">
-        <section class="card" aria-labelledby="h-m-types">
-          <div class="card-head"><h2 id="h-m-types">활동 유형</h2></div>
-          <div class="card-body">
-            <p class="sub">전체 기록 가운데 그 유형이 붙은 기록 수 (한 기록에 여러 유형이 붙을 수 있습니다)</p>
-            <ul class="meters" id="m-types"></ul>
-            <p class="more" id="m-types-more"></p>
-          </div>
-        </section>
-        <section class="card" aria-labelledby="h-m-skills">
-          <div class="card-head"><h2 id="h-m-skills">핵심 역량</h2></div>
-          <div class="card-body">
-            <p class="sub">전체 기록 가운데 그 역량이 붙은 기록 수</p>
-            <ul class="meters" id="m-skills"></ul>
-            <p class="more" id="m-skills-more"></p>
-          </div>
-        </section>
         <section class="card" aria-labelledby="h-m-ncs">
           <div class="card-head"><h2 id="h-m-ncs">직업기초능력</h2></div>
           <div class="card-body">
@@ -1797,10 +2016,11 @@ PAGE = """<!doctype html>
         <div class="card-head"><h2 id="h-upload">파일 등록</h2></div>
         <div class="card-body">
           <label id="drop">
-            <input type="file" id="pick" multiple accept=".pdf,.docx,.pptx,.txt,.md,.csv,image/*">
+            <input type="file" id="pick" multiple accept=".pdf,.docx,.pptx,.hwp,.hwpx,.txt,.md,.csv,image/*">
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg>
             <strong>여기에 파일을 끌어다 놓으세요</strong>
           </label>
+          <div class="coach coach-up" id="coach-up" role="note" aria-live="polite" hidden></div>
 
           <ul id="pending" aria-label="올릴 파일"></ul>
           <p id="note"></p>
@@ -1812,14 +2032,14 @@ PAGE = """<!doctype html>
           <div class="actions">
             <button type="button" id="register" class="btn" disabled>등록</button>
             <button type="button" id="clear" class="plain" disabled>모두 빼기</button>
-            <label class="opt">여러 파일은
-              <select id="bundle">
-                <option value="auto">내용을 보고 같은 활동끼리 묶기</option>
-                <option value="one">전부 한 묶음(기록 1건)으로</option>
-                <option value="each">파일마다 따로 기록</option>
-              </select>
-            </label>
           </div>
+          <div class="coach coach-reg" id="coach-reg" role="note" aria-live="polite" hidden>
+            <span class="coach-step">사용법 안내 · 3단계</span>
+            <b>이제 '등록'을 눌러 보세요</b>
+            <span id="coach-reg-text"></span>
+            <button type="button" class="coach-skip">안내 건너뛰기</button>
+          </div>
+          <p id="ai-status" class="ai-status" role="status" hidden></p>
           <ul id="log"></ul>
         </div>
       </section>
@@ -1875,6 +2095,8 @@ PAGE = """<!doctype html>
               <span id="ai-state" role="status"></span>
             </div>
           </form>
+          <div class="coach" id="coach-ask" role="note" aria-live="polite" hidden></div>
+          <div class="coach" id="coach-res" role="note" aria-live="polite" hidden></div>
           <div class="ai-needs" id="ai-needs" hidden></div>
           <p class="ai-head" id="ai-head" hidden></p>
           <ol class="ai-results" id="ai-results" hidden></ol>
@@ -1957,6 +2179,22 @@ PAGE = """<!doctype html>
     </form>
   </dialog>
 
+  <dialog id="share-dlg" aria-labelledby="share-head">
+    <form id="share-form" method="dialog">
+      <h2 id="share-head">같은 네트워크에 공개</h2>
+      <p class="share-note">같은 와이파이에 있는 사람이 아래 주소나 QR 코드로 들어와 함께 쓸 수 있어요 (지금은 시연용으로 처음부터 켜져 있어요).
+        비밀번호가 없으니 시연이 끝나면 꺼 두세요.</p>
+      <label class="share-sw"><input type="checkbox" id="share-on"> 공개하기</label>
+      <label class="share-sw"><input type="checkbox" id="share-edit"> 다른 사람도 파일 등록 · 삭제 · 수정 허용</label>
+      <div id="share-where" hidden>
+        <div id="share-qr"></div>
+        <div id="share-url"></div>
+      </div>
+      <p id="share-err" role="alert"></p>
+      <div class="acts"><span class="gap"></span><button class="plain" value="close">닫기</button></div>
+    </form>
+  </dialog>
+
   <dialog id="cls-dlg" aria-labelledby="cls-head">
     <form id="cls-form" novalidate>
       <h2 id="cls-head">분류 직접 고르기</h2>
@@ -1993,12 +2231,22 @@ PAGE = """<!doctype html>
 <section id="intro" aria-labelledby="intro-title" hidden>
   <header class="intro-top">
     <img src="/static/knu-logo.png" alt="강원대학교 KANGWON NATIONAL UNIVERSITY" width="277" height="58">
+    <button type="button" class="tour-btn" id="tour-btn">
+      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6M12 17.2v.1"/></svg>
+      사용법 안내
+    </button>
   </header>
   <div class="intro-main" id="intro-hero">
     <h1 id="intro-title">흩어진 활동 기록,<br>AI가 한눈에 정리해요</h1>
     <p>공고문, 감상문, 보고서를 올리기만 하면 분류부터 일정 알림까지 알아서 챙겨 드려요</p>
     <div class="intro-acts">
       <button type="button" class="intro-go" id="intro-start">시작하기</button>
+      <div class="coach" id="coach-start" role="note" aria-live="polite" hidden>
+        <span class="coach-step">사용법 안내 · 1단계</span>
+        <b>여기서 시작해요</b>
+        <span>'시작하기' 버튼을 눌러 보세요. 무엇을 할지 고르는 창이 열려요.</span>
+        <button type="button" class="coach-skip">안내 건너뛰기</button>
+      </div>
     </div>
   </div>
   <div class="intro-main" id="intro-pick" hidden>
@@ -2020,6 +2268,26 @@ PAGE = """<!doctype html>
         <span>AI나 키워드로 활동 기록을 찾아요</span>
       </button>
     </div>
+    <div class="coach-row">
+      <div class="coach" id="coach-flow" role="note" aria-live="polite" hidden>
+        <span class="coach-step">사용법 안내 · 마지막</span>
+        <b>'워크플로우'를 눌러 보세요</b>
+        <span>전체 일정과 활동을 한눈에 보는 화면이에요. 누르면 안내가 끝나요.</span>
+        <button type="button" class="coach-skip">안내 건너뛰기</button>
+      </div>
+      <div class="coach" id="coach-pick" role="note" aria-live="polite" hidden>
+        <span class="coach-step">사용법 안내 · 2단계</span>
+        <b>먼저 활동 자료를 올려 봐요</b>
+        <span>'AI 분류'를 눌러 보세요. 공고문이나 보고서를 올리면 AI가 활동 유형과 역량, 일정을 알아서 정리해요.</span>
+        <button type="button" class="coach-skip">안내 건너뛰기</button>
+      </div>
+      <div class="coach" id="coach-find" role="note" aria-live="polite" hidden>
+        <span class="coach-step">사용법 안내 · 4단계</span>
+        <b>정리한 활동을 찾아봐요</b>
+        <span>'포트폴리오 검색'을 눌러 보세요. AI에게 물어보거나 키워드로 방금 정리한 활동을 찾을 수 있어요.</span>
+        <button type="button" class="coach-skip">안내 건너뛰기</button>
+      </div>
+    </div>
     <button type="button" class="pick-back" data-back="intro-hero">← 처음으로</button>
   </div>
   <div class="intro-main" id="intro-find" hidden>
@@ -2035,6 +2303,14 @@ PAGE = """<!doctype html>
         <strong>키워드 기반 검색</strong>
         <span>단어 · 날짜 · 분류를 골라 딱 맞는 기록만 찾아요</span>
       </button>
+    </div>
+    <div class="coach-row two">
+      <div class="coach" id="coach-ai" role="note" aria-live="polite" hidden>
+        <span class="coach-step">사용법 안내 · 5단계</span>
+        <b>'AI 기반 검색'을 눌러 보세요</b>
+        <span>자기소개서 문항처럼 물어보면 AI가 내 기록 가운데 맞는 활동을 골라 줘요. 다음 화면에서 쓰는 법을 알려 드릴게요.</span>
+        <button type="button" class="coach-skip">안내 건너뛰기</button>
+      </div>
     </div>
     <button type="button" class="pick-back" data-back="intro-pick">← 이전으로</button>
   </div>
@@ -2071,9 +2347,8 @@ drop.addEventListener('drop', e => { drop.classList.remove('over'); stage([...e.
 pick.addEventListener('change', () => { stage([...pick.files]); pick.value = ''; });
 $('register').addEventListener('click', register);
 $('clear').addEventListener('click', () => { pending = []; renderPending(); });
-$('bundle').value = localStorage.getItem('bundleMode') || 'auto';   // 마지막으로 고른 방식을 기억한다
-if (!$('bundle').value) $('bundle').value = 'auto';
-$('bundle').addEventListener('change', () => { localStorage.setItem('bundleMode', $('bundle').value); renderPending(); });
+// 여러 파일은 언제나 AI가 내용을 보고 같은 활동끼리 묶는다 (공고문 + 감상문은 한 기록, 다른 활동은 따로)
+const BUNDLE = 'auto';
 
 let pending = [];   // 올렸지만 아직 등록을 누르지 않은 파일들
 let busy = false;   // 등록(분석·저장)이 진행 중인지
@@ -2101,7 +2376,7 @@ function renderPending() {
     out.setAttribute('aria-label', `${f.name} 빼기`);
     out.addEventListener('click', () => { pending.splice(i, 1); renderPending(); });
   });
-  const n = pending.length, mode = $('bundle').value;
+  const n = pending.length, mode = BUNDLE;
   $('register').disabled = busy || !n;
   $('register').textContent = busy ? '등록 중…' : n ? `등록 (${n}개)` : '등록';
   $('clear').disabled = !n;
@@ -2111,6 +2386,7 @@ function renderPending() {
     : mode === 'one' ? `등록을 누르면 파일 ${n}개가 기록 1건으로 저장됩니다. 제목은 맨 위 파일에서 가져옵니다.`
     : mode === 'auto' ? `등록을 누르면 AI가 파일 ${n}개를 읽고, 같은 활동(예: 공고문 + 감상문)끼리는 묶고 다른 활동은 따로 기록합니다.`
     : `등록을 누르면 파일 ${n}개가 각각 따로 기록됩니다.`;
+  if (tourReady) renderTour();   // 사용법 안내: 파일을 올려 두면 '등록' 버튼을 가리킨다
 }
 
 // 등록 진행을 보여 주는 곰돌이. 보낸 요청 수만큼 화면을 나눠 앞으로 가고,
@@ -2160,12 +2436,13 @@ const bear = {
 // 묶음이면 전부 한 요청으로, 아니면 파일마다 따로 보낸다
 async function register() {
   if (busy || !pending.length) return;
+  if (tour === 'upload') return demoRegister();   // 사용법 안내 중에는 실제로 저장하지 않고 예시로 보여 준다
   const files = pending;
   pending = [];
   busy = true;
   renderPending();
   // auto · one 은 전부 한 요청으로 보낸다 (auto 는 서버가 내용을 보고 기록 여러 건으로 나눈다)
-  const mode = $('bundle').value;
+  const mode = BUNDLE;
   const groups = mode !== 'each' && files.length > 1 ? [files] : files.map(f => [f]);
   const memo = $('memo').value.trim();   // 따로 기록할 때는 같은 메모가 기록마다 들어간다
   const failed = [];
@@ -2214,6 +2491,7 @@ async function send(group, memo, mode) {
       throw new Error(data.error);
     }
     const items = data.items || [data.item];
+    if (tour === 'upload') setTour(data.pending ? 'wait' : 'found');   // 사용법 안내 3단계 → 정리 기다리기
     if (data.pending) {
       // 파일은 바로 저장됐고, AI 분류는 뒤에서 한다. 끝나면 알림(toast)으로 알려 준다
       li.textContent = `${label} — 등록했습니다. AI가 분류하는 중…`;
@@ -2247,10 +2525,64 @@ async function send(group, memo, mode) {
   }
 }
 
+// ── 사용법 안내용 예시 등록: 파일을 서버에 보내지 않고, 미리 준비한 분류 결과로 등록 · AI 분류 과정을 보여 준다.
+//    예시 기록은 화면에만 있고, 안내가 끝나면(또는 건너뛰면) 지워진다 ──
+const DEMO_FILE = '[예시] 2027 여름방학 해외 교육봉사단 모집 공고.pdf';
+let demoRec = null;
+function renderAllRecords() {
+  renderDashboard();
+  renderFilters();
+  renderList();
+  renderCalendar();
+}
+function demoStage() {
+  stage([new File(['사용법 안내용 예시 파일'], DEMO_FILE, { type: 'application/pdf' })]);
+}
+async function demoRegister() {
+  const files = pending;
+  pending = [];
+  busy = true;
+  renderPending();
+  const li = document.createElement('li');
+  li.className = 'ok';
+  li.textContent = `${files[0].name}${files.length > 1 ? ` 외 ${files.length - 1}개` : ''} — 등록했습니다. AI가 분류하는 중… `
+                 + '(사용법 안내용 예시라 실제로 저장하지는 않아요)';
+  log.prepend(li);
+  demoRec = { file: '__demo__', demo: true, pending: 'demo', title: '[예시] 2027 여름방학 해외 교육봉사단',
+              start: null, end: null, apply_start: null, apply_end: null, types: [], skills: [], ncs: [], keywords: [] };
+  records = [...records.filter(r => !r.demo), demoRec];
+  fresh.add('__demo__');
+  setTour('wait');
+  renderAllRecords();
+  checkJobs();   // 'AI 기반 포트폴리오 분류 중' 안내
+  bear.start(1);
+  await new Promise(done => setTimeout(done, calm.matches ? 500 : 3000));
+  delete demoRec.pending;
+  Object.assign(demoRec, {
+    start: '2027-07-05', end: '2027-07-16', apply_start: '2027-01-04', apply_end: '2027-01-22',
+    types: ['봉사활동', '공모전 및 대외활동'], skills: ['의사소통능력', '협업능력', '책임감 및 성실성'],
+    ncs: ['의사표현능력', '팀웍능력', '국제감각'], keywords: ['해외봉사', '교육봉사', '글로벌'],
+  });
+  busy = false;
+  bear.finish();
+  li.textContent = `${files[0].name} — 등록 완료: ${demoRec.title} (예시)`;
+  renderPending();
+  renderAllRecords();
+  checkJobs();   // 'AI 분류가 끝났어요' 알림, 사용법 안내 → 정리 끝
+}
+function clearDemoRec() {
+  if (!demoRec) return;
+  demoRec = null;
+  records = records.filter(r => !r.demo);
+  fresh.delete('__demo__');
+  renderAllRecords();
+}
+
 // 기록에 딸린 파일 이름들 (묶음 기록이면 여러 개)
 const filesOf = it => (Array.isArray(it.files) && it.files.length ? it.files : [it.file]);
 
 async function remove(it) {
+  if (it.demo) return clearDemoRec();   // 사용법 안내용 예시 기록은 화면에서만 지운다
   const names = filesOf(it);
   const what = names.length > 1 ? `파일 ${names.length}개` : `파일(${names[0]})`;
   if (!confirm(`"${it.title}" 기록을 삭제할까요?\\nuploads 폴더에 저장된 ${what}도 함께 지워집니다.`)) return;
@@ -2341,6 +2673,52 @@ function memoBox(parent, it) {
   };
 
   view(false);
+}
+
+// 기록 이름 바꾸기: 줄의 제목 자리에 입력 칸을 띄운다. Enter 로 저장, Esc 로 취소
+function renameForm(it, row, toggle, ren) {
+  if (row.querySelector('.ren-form')) return;
+  const form = document.createElement('form');
+  form.className = 'ren-form';
+  const input = add(form, 'input');
+  input.type = 'text';
+  input.maxLength = 100;
+  input.value = it.title;
+  input.required = true;
+  input.setAttribute('aria-label', '새 기록 이름');
+  const save = add(form, 'button', '저장');
+  save.type = 'submit';
+  save.className = 'plain';
+  const cancel = add(form, 'button', '취소');
+  cancel.type = 'button';
+  cancel.className = 'plain';
+  toggle.hidden = ren.hidden = true;
+  toggle.after(form);
+  const close = () => { form.remove(); toggle.hidden = ren.hidden = false; ren.focus(); };
+  cancel.addEventListener('click', close);
+  input.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); close(); } });
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const title = input.value.trim().split(' ').filter(Boolean).join(' ');
+    if (!title) return input.focus();
+    if (title === it.title) return close();
+    if (it.demo) { it.title = title; renderAllRecords(); return; }   // 예시 기록: 화면에서만
+    save.disabled = cancel.disabled = input.disabled = true;
+    try {
+      const res = await fetch('/api/title', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                              body: JSON.stringify({ file: it.file, title }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      it.title = data.title;
+      it.renamed = true;
+      renderAllRecords();   // 홈 · 달력 · 일정 등 이름이 보이는 곳을 모두 새로 그린다
+    } catch (err) {
+      alert(`이름을 바꾸지 못했습니다: ${err.message}`);
+      save.disabled = cancel.disabled = input.disabled = false;
+    }
+  });
+  input.focus();
+  input.select();
 }
 
 // 기록 줄 앞에 붙는 아이콘 (고정된 그림이라 innerHTML 로 넣어도 안전)
@@ -2630,12 +3008,32 @@ async function refresh(force = true) {
   if (force || text !== shownJson) {
     shownJson = text;
     records = JSON.parse(text);
+    if (demoRec) records.push(demoRec);   // 사용법 안내용 예시 기록은 서버에 없으니 화면에만 붙여 둔다
     renderDashboard();
     renderFilters();
     renderList();
     renderCalendar();
   }
   checkJobs();
+}
+
+// 파일 등록 칸 아래 안내: 분류하는 동안 'AI 기반 포트폴리오 분류 중', 끝나면 잠깐 '마쳤어요'
+let aiStatusTimer = null;
+function showAiStatus(n) {
+  const box = $('ai-status');
+  if (n) {
+    clearTimeout(aiStatusTimer);
+    box.hidden = false;
+    box.className = 'ai-status run';
+    box.replaceChildren();
+    const txt = add(box, 'span');
+    add(txt, 'b', `AI 기반 포트폴리오 분류 중… (${n}건)`);
+    add(txt, 'small', '끝나면 알려 드릴게요. 그동안 다른 화면을 봐도 돼요');
+  } else if (!box.hidden && box.classList.contains('run')) {
+    box.className = 'ai-status done';
+    box.textContent = '✓ AI 기반 포트폴리오 분류를 마쳤어요';
+    aiStatusTimer = setTimeout(() => { box.hidden = true; }, 5000);
+  }
 }
 
 // ── 뒤에서 하는 AI 분류: 끝날 때까지 몇 초마다 다시 불러오고, 끝나면 알려 준다 ──
@@ -2663,6 +3061,8 @@ function checkJobs() {
       file: done[0].file,
     });
   }
+  showAiStatus(records.filter(r => r.pending).length);
+  if (tour === 'wait' && !records.some(r => r.pending)) setTour('found');   // 사용법 안내: 정리가 끝났다
   clearTimeout(jobTimer);
   if (records.some(r => r.pending)) jobTimer = setTimeout(() => refresh(false).catch(() => {}), JOB_POLL_MS);
 }
@@ -2677,6 +3077,7 @@ $('fav-only').addEventListener('click', () => {
 });
 
 async function toggleFav(it, btn) {
+  if (it.demo) { it.fav = !it.fav; renderList(); return; }   // 예시 기록: 화면에서만
   const on = !it.fav;
   // 맥이 아니면 알림을 브라우저가 띄우므로, 처음 관심 표시할 때 알림 허락을 받는다
   if (on && !nativeAlerts && 'Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -3087,6 +3488,12 @@ function drawRecords(box, items, emptyText) {
       add(line, 'span', `${next.kind} ${dday(next.left)}`).className = next.left <= NEAR_DAYS ? 'due near' : 'due';
     }
 
+    const ren = add(row, 'button', '✎ 이름');
+    ren.type = 'button';
+    ren.className = 'plain ren';
+    ren.setAttribute('aria-label', `${it.title} 이름 바꾸기`);
+    ren.addEventListener('click', () => renameForm(it, row, toggle, ren));
+
     const fav = add(row, 'button', it.fav ? '★ 관심' : '☆ 관심');
     fav.type = 'button';
     fav.className = 'plain fav' + (it.fav ? ' on' : '');
@@ -3236,6 +3643,56 @@ for (const id of ['go-home', 'brand']) {
 }
 // 펼친 메뉴는 메뉴 항목을 고르거나, 메뉴 밖을 누르거나, Esc 를 누르면 다시 위로 접힌다
 $('side').addEventListener('click', e => { if (e.target.closest('.nav-link:not(.nav-parent)')) setMenu(false); });
+// ── 같은 네트워크에 공개 (설정은 이 컴퓨터에서만. 다른 컴퓨터에서 열면 메뉴가 숨고, 보기 전용이면 고치는 버튼도 숨는다) ──
+function showShare(d) {
+  $('share-on').checked = d.on;
+  $('share-edit').checked = d.edit;
+  $('share-edit').disabled = !d.on;
+  $('share-badge').textContent = d.on ? '켜짐' : '꺼짐';
+  $('share-badge').classList.toggle('on', d.on);
+  $('share-where').hidden = !d.on;
+  const box = $('share-url');
+  box.replaceChildren();
+  $('share-qr').innerHTML = d.on ? (d.qr || '') : '';   // 서버가 만든 QR 그림 (주소만 들어 있다)
+  if (!d.on) return;
+  if (!d.urls.length) { add(box, 'span', '네트워크 주소를 찾지 못했어요. 와이파이에 연결돼 있는지 확인하세요.'); return; }
+  d.urls.forEach(u => add(box, 'b', u));
+  add(box, 'span', '휴대폰 카메라로 QR 코드를 찍거나, 주소를 브라우저에 입력하세요');
+}
+async function setShare(body) {
+  $('share-err').textContent = '';
+  try {
+    const res = await fetch('/api/share', { method: body ? 'POST' : 'GET',
+      headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    showShare(data);
+  } catch (e) { $('share-err').textContent = `공개 설정을 바꾸지 못했습니다: ${e.message}`; }
+}
+$('nav-share').addEventListener('click', () => { setShare(); $('share-dlg').showModal(); });
+$('share-on').addEventListener('change', e => setShare({ on: e.target.checked }));
+$('share-edit').addEventListener('change', e => setShare({ edit: e.target.checked }));
+fetch('/api/me').then(r => r.json()).then(me => {
+  document.body.classList.toggle('viewonly', !me.edit);
+  if (me.remote) { $('nav-share').hidden = true; $('nav-share').previousElementSibling.hidden = true; }
+  else setShare();
+}).catch(() => {});
+
+// ── 시연용 화면: 고르면 '큰 글씨 시연 모드' 가 켜진다 (발표 화면에서 뒤쪽까지 읽히게). 다음에 열어도 기억 ──
+function setPresent(on) {
+  document.documentElement.classList.toggle('present', on);
+  localStorage.setItem('present', on ? '1' : '0');
+  $('present-toggle').setAttribute('aria-pressed', String(on));
+  $('present-toggle').querySelector('span').textContent = `큰 글씨 시연 모드: ${on ? '켜짐' : '꺼짐'}`;
+}
+setPresent(localStorage.getItem('present') === '1');
+$('nav-demo').addEventListener('click', () => {
+  const open = $('nav-demo').getAttribute('aria-expanded') !== 'true';
+  $('nav-demo').setAttribute('aria-expanded', String(open));
+  $('nav-demo-sub').hidden = !open;
+});
+document.querySelectorAll('.demo-go').forEach(a => a.addEventListener('click', () => setPresent(true)));
+$('present-toggle').addEventListener('click', () => setPresent(!document.documentElement.classList.contains('present')));
 $('nav-search').addEventListener('click', () => {
   const open = $('nav-search').getAttribute('aria-expanded') !== 'true';
   $('nav-search').setAttribute('aria-expanded', String(open));
@@ -3258,10 +3715,9 @@ new ResizeObserver(() => {
 $('to-search-kw').addEventListener('click', () => { setView('search-kw'); window.scrollTo(0, 0); });
 $('to-search-ai').addEventListener('click', () => { setView('search-ai'); window.scrollTo(0, 0); $('ai-q').focus(); });
 const VIEWS = { home: ['view-home', 'go-home'], upload: ['view-upload', 'nav-upload'], search: ['view-search', 'nav-search'] };
-document.querySelector('.knu-logo').addEventListener('click', e => {   // 로고: 홈 화면 맨 위로
+document.querySelector('.knu-logo').addEventListener('click', e => {   // 로고: 메인 화면(무엇을 할까요?)으로
   e.preventDefault();
-  setView('home');
-  window.scrollTo({ top: 0, behavior: calm.matches ? 'auto' : 'smooth' });
+  openIntro('intro-pick');
 });
 for (const btn of document.querySelectorAll('.back-home')) {
   btn.addEventListener('click', () => {
@@ -3295,18 +3751,32 @@ function renderFlip(name) {
     btn.setAttribute('aria-label', `${f.label} 화면으로`);
   }
 }
+// 지금 화면을 잠깐 빼낸 뒤(.2초) 새 화면을 미끄러뜨려 넣는다. 빠르게 여러 번 눌러도 한 번씩만 넘어간다
+let flipping = false;
+const QUIET = matchMedia('(prefers-reduced-motion: reduce)');
 for (const id of ['flip-prev', 'flip-next']) {
   $(id).addEventListener('click', () => {
-    const go = $(id).dataset.go;
-    document.body.dataset.slide = id === 'flip-next' ? 'next' : 'prev';
-    setView(go === 'search' ? lastSearch : go);
-    window.scrollTo(0, 0);
-    setTimeout(() => delete document.body.dataset.slide, 450);
+    if (flipping) return;
+    const go = $(id).dataset.go, dir = id === 'flip-next' ? 'next' : 'prev';
+    const target = go === 'search' ? lastSearch : go;
+    const now = document.querySelector('.view:not([hidden])');
+    const enter = () => {
+      if (now) now.classList.remove('leave-next', 'leave-prev');
+      document.body.dataset.slide = dir;
+      setView(target);
+      window.scrollTo({ top: 0, behavior: 'instant' });
+      setTimeout(() => { delete document.body.dataset.slide; flipping = false; }, 600);
+    };
+    if (!now || QUIET.matches) { enter(); return; }
+    flipping = true;
+    now.classList.add('leave-' + dir);
+    setTimeout(enter, 200);
   });
 }
 
 // 화면만 바꾼다 (주소는 그대로)
 function showView(name) {
+  queueMicrotask(() => { if (tourReady) renderTour(); });   // 사용법 안내 말풍선을 지금 화면에 맞춘다
   const [mode, title] = SEARCH_MODES[name] || ['', '상세검색'];
   if (mode) { name = 'search'; lastSearch = 'search-' + mode; }
   renderFlip(VIEWS[name] ? name : 'home');
@@ -3931,8 +4401,130 @@ for (const chip of document.querySelectorAll('.example')) {
   chip.addEventListener('click', () => { $('ai-q').value = chip.textContent; runAi(); });
 }
 
+// ── 최근 AI 검색: 마지막으로 물어본 질문과 AI가 고른 활동을 홈(워크플로우) 화면 '핵심 역량' 옆에 요약해 둔다.
+//    진짜 검색은 이 컴퓨터에 기억하고(localStorage), 사용법 안내의 예시 결과는 안내가 끝나면 지운다 ──
+let lastAskDemo = null;
+function askSummary(data) {
+  return {
+    question: data.question, at: Date.now(),
+    skills: (data.needs && data.needs.skills) || [],
+    results: data.results.filter(r => !r.below).slice(0, 3)
+      .map(r => ({ title: r.title, score: r.score, fit: r.fit || '', reason: (r.reason || '').trim(), file: r.file })),
+  };
+}
+function saveLastAsk(data, demo) {
+  const sum = askSummary(data);
+  if (demo) lastAskDemo = sum; else localStorage.setItem('lastAsk', JSON.stringify(sum));
+  renderLastAsk();
+}
+function renderLastAsk() {
+  const box = $('last-ask');
+  let a = lastAskDemo;
+  if (!a) try { a = JSON.parse(localStorage.getItem('lastAsk') || 'null'); } catch { a = null; }
+  box.replaceChildren();
+  const again = text => {
+    const b = add(box, 'button', text);
+    b.type = 'button';
+    b.className = 'plain';
+    b.addEventListener('click', () => {
+      setView('search-ai');
+      window.scrollTo(0, 0);
+      if (a) $('ai-q').value = a.question;
+      $('ai-q').focus();
+    });
+  };
+  if (!a) {
+    add(box, 'p', '아직 AI에게 물어본 내용이 없어요. AI 기반 검색에서 자기소개서 문항처럼 물어보면, 질문과 AI가 고른 활동이 여기에 요약돼요.')
+      .className = 'la-empty';
+    again('AI 기반 검색으로');
+    return;
+  }
+  add(box, 'p', `“${a.question}”`).className = 'la-q';
+  const when = add(box, 'p', new Date(a.at).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
+  when.className = 'la-when';
+  if (a === lastAskDemo) add(when, 'span', '사용법 안내 예시').className = 'la-demo';
+  if (a.skills.length) {
+    const tags = add(box, 'p');
+    tags.className = 'tags';
+    add(tags, 'b', '필요한 역량');
+    for (const n of a.skills) add(tags, 'span', n);
+  }
+  if (a.results.length) {
+    const ul = add(box, 'ul');
+    ul.className = 'la-list';
+    for (const r of a.results) {
+      const li = add(ul, 'li');
+      add(li, 'b', `${r.score}%`);
+      add(li, 'span', r.title).className = 't';
+      add(li, 'span', r.reason || (r.fit ? `적합도 ${r.fit}` : '')).className = 'r';
+    }
+  } else add(box, 'p', '맞는 활동을 찾지 못했어요.').className = 'la-empty';
+  again('AI 기반 검색에서 다시 보기');
+}
+
+// 사용법 안내 중에는 진짜 AI 대신 미리 준비한 예시 결과를 보여 준다 (기록이 없어도, AI 가 꺼져 있어도 따라 할 수 있게)
+let aiDemo = false;
+function demoAiData(question) {
+  const r = (title, score, fit, reason, shows, start, end, skills, ncs, why, activity) =>
+    ({ title, score, fit, reason, shows, start, end, skills, ncs, rag: score - 4, meaning: score - 9, keyword: score - 20, why, file: '', activity });
+  return {
+    question, enough: true, relevant: 50, llm: '예시',
+    needs: { skills: ['협업능력', '문제해결능력'], ncs: ['팀웍능력', '갈등관리능력', '문제처리능력'], types: [] },
+    results: [
+      r('캡스톤디자인 · 스마트팜 자동 환기 시스템', 91, '높음',
+        ' 팀원 4명과 역할을 나눠 센서 오작동 원인을 함께 찾아 고친 과정이 질문과 딱 맞아요.',
+        ['협업능력', '문제해결능력'], '2025-09-01', '2025-12-12', ['협업능력', '문제해결능력', '직무 전문성'],
+        ['팀웍능력', '문제처리능력'], ['팀 프로젝트', '문제 해결'],
+        '온습도 센서로 비닐하우스 창을 자동으로 여닫는 장치를 만들고, 센서 오작동을 팀원과 함께 분석해 고친 프로젝트.'),
+      r('교내 AI 해커톤 (팀장)', 78, '높음',
+        ' 마감 직전 의견 충돌을 조율해 결과물을 완성한 경험이라 협업 근거로 쓸 수 있어요.',
+        ['협업능력', '리더십'], '2025-07-18', '2025-07-19', ['리더십', '협업능력', '창의성'],
+        ['갈등관리능력', '리더십능력'], ['해커톤', '팀장'],
+        '무박 2일 해커톤에서 팀장을 맡아 역할을 나누고, 의견 충돌을 조율해 AI 학습 도우미 시제품을 완성한 활동.'),
+      r('지역 아동센터 학습 멘토링 봉사', 54, '보통',
+        ' 다른 멘토들과 수업 방식을 맞춘 경험이 있지만, 문제 해결 과정은 드러나지 않아요.',
+        ['협업능력'], '2025-03-04', '2025-06-20', ['책임감 및 성실성', '의사소통능력'],
+        ['팀웍능력', '경청능력'], ['봉사', '멘토링'],
+        '지역 아동센터 초등학생에게 주 2회 수학을 가르치고, 다른 멘토들과 수업 방식을 맞춘 봉사 활동.'),
+    ],
+  };
+}
+async function demoAi(question) {
+  aiBusy = true;
+  setTour('asking');
+  $('ai-run').disabled = true;
+  $('ai-state').textContent = '분류하는 중... (사용법 안내용 예시)';
+  await new Promise(done => setTimeout(done, calm.matches ? 300 : 1800));
+  aiDemo = true;
+  const demo = demoAiData(question);
+  renderAi(demo);
+  saveLastAsk(demo, true);   // 홈 화면 '최근 AI 검색'에도 (예시로) 올린다
+  $('ai-head').textContent = '사용법 안내용 예시 결과예요 (내 기록이 아니에요) · ' + $('ai-head').textContent;
+  $('ai-state').textContent = '예시 결과를 보여 드렸어요.';
+  aiBusy = false;
+  $('ai-run').disabled = false;
+  setTour('result');
+  // 결과(필요한 분류부터)가 화면 위쪽에 오게 내린다
+  const top = $('ai-needs').getBoundingClientRect().top + window.scrollY - 90;
+  window.scrollTo({ top, behavior: calm.matches ? 'auto' : 'smooth' });
+}
+function clearAiDemo() {   // 안내가 끝나면 예시 결과를 지우고, 이제 진짜로 물어볼 수 있게 한다
+  if (!aiDemo) return;
+  aiDemo = false;
+  $('ai-results').replaceChildren();
+  $('ai-results').hidden = $('ai-head').hidden = $('ai-needs').hidden = true;
+  $('ai-state').textContent = '';
+  $('ai-q').value = '';
+  lastAskDemo = null;
+  renderLastAsk();
+}
+
 async function runAi() {
   if (aiBusy) return;
+  if (tour === 'ask' || tour === 'asking') {   // 사용법 안내: 칸이 비어 있으면 예시 질문으로 채운다
+    if (!$('ai-q').value.trim()) $('ai-q').value = '팀원과 협업하여 문제를 해결한 경험을 서술하시오';
+    return demoAi($('ai-q').value.trim());
+  }
   const question = $('ai-q').value.trim();
   if (!question) { $('ai-state').textContent = '프롬프트를 적어 주세요.'; $('ai-q').focus(); return; }
   aiBusy = true;
@@ -3949,6 +4541,7 @@ async function runAi() {
     if (!res.ok) throw new Error(data.error || `서버 오류 (${res.status})`);
     aiFirst = false;
     renderAi(data);
+    saveLastAsk(data, false);   // 홈 화면 '최근 AI 검색'에 요약해 둔다
     $('ai-state').textContent = data.enough ? '연관성 높은 활동을 찾았습니다.' : '관련 활동이 부족합니다.';
   } catch (err) {
     $('ai-state').textContent = '분류하지 못했습니다: ' + err.message;
@@ -3967,7 +4560,7 @@ function renderAi(data) {
   needs.replaceChildren();
   needs.hidden = !data.needs;
   if (data.needs) {
-    add(needs, 'h3', `AI(${data.llm})가 고른, 이 요청에 필요한 분류`);
+    add(needs, 'h3', 'AI가 고른 필요한 분류');
     tagRow(needs, '핵심 역량', data.needs.skills, '없음');
     tagRow(needs, '직업기초능력', ncsText(data.needs.ncs), '없음');
     if (data.needs.types.length) tagRow(needs, '활동 유형', data.needs.types, '없음');
@@ -4020,12 +4613,83 @@ function renderAi(data) {
                                                                  [`키워드 ${r.keyword}%`], r.why);
     add(main, 'span', '근거: ' + why.join(' · ')).className = 'why';
 
-    const go = add(li, 'button', '타임라인에서 보기');
+    const acts = add(li, 'div');
+    acts.className = 'ai-acts';
+    const it = records.find(x => x.file === r.file);
+    // 꺼내 쓰기: 이 활동을 자기소개서에 바로 쓸 수 있게 정리해 보여 주고 복사한다
+    const pull = add(acts, 'button', '✍ 꺼내 쓰기');
+    pull.type = 'button';
+    pull.className = 'btn pull-btn';
+    pull.setAttribute('aria-expanded', 'false');
+    pull.addEventListener('click', () => pullOut(li, pull, data.question, r, it));
+    const go = add(acts, 'button', '타임라인에서 보기');
     go.type = 'button';
     go.className = 'plain';
-    const it = records.find(x => x.file === r.file);
     if (it) go.addEventListener('click', () => showRecord(it)); else go.disabled = true;
   }
+  if (typeof renderTour === 'function' && tourReady) renderTour();   // 안내 중이면 첫 '꺼내 쓰기' 를 가리킨다
+}
+
+// ── 꺼내 쓰기: 고른 활동을 자기소개서에 붙여 넣을 재료로 정리한다 (문항 · 활동 · 역량 · 내용 · 이유 · 메모 + 쓰는 순서) ──
+function pullText(question, r, it) {
+  const period = r.start ? ` (${r.start}${r.end && r.end !== r.start ? ' ~ ' + r.end : ''})` : '';
+  const what = r.activity || (it && it.activity) || '';
+  const memo = it && it.memo;
+  const lines = [];
+  if (question) lines.push(`[자기소개서 문항] ${question}`);
+  lines.push(`[활동] ${r.title}${period}`);
+  if (r.shows && r.shows.length) lines.push(`[보여 줄 역량] ${r.shows.join(', ')}`);
+  if (what) lines.push(`[활동 내용] ${what}`);
+  if (r.reason) lines.push(`[이 활동을 고른 이유] ${r.reason.trim()}`);
+  if (memo) lines.push(`[내 메모] ${memo}`);
+  lines.push('', '[이렇게 써 보세요]',
+    `1. 상황: ${r.title}${period}에서`,
+    '2. 내 역할: 내가 맡은 일',
+    `3. 행동: ${(r.shows && r.shows.length ? r.shows.join(' · ') : '역량')}을(를) 보여 준 구체적인 행동`,
+    '4. 결과 · 배운 점: 숫자나 변화로 드러난 결과');
+  return lines.join('\\n');
+}
+async function copyText(text) {
+  try {   // 1.5초 안에 답이 없으면(창에 초점이 없을 때 등) 아래 방법으로
+    const ok = await Promise.race([navigator.clipboard.writeText(text).then(() => true),
+                                   new Promise(done => setTimeout(() => done(false), 1500))]);
+    if (ok) return true;
+  } catch (e) { /* http 로 다른 컴퓨터에서 열면 막힌다: 아래 방법으로 */ }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.cssText = 'position:fixed;opacity:0';
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  area.remove();
+  return ok;
+}
+async function pullOut(li, btn, question, r, it) {
+  let box = li.querySelector('.pull');
+  if (box && btn.getAttribute('aria-expanded') === 'true') {   // 다시 누르면 접는다
+    box.hidden = true;
+    btn.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  const text = pullText(question, r, it);
+  if (!box) {
+    box = add(li, 'div');
+    box.className = 'pull';
+    add(box, 'b', '자기소개서 재료');
+    add(box, 'pre', text);
+    const again = add(box, 'button', '다시 복사');
+    again.type = 'button';
+    again.className = 'plain';
+    again.addEventListener('click', async () => { again.textContent = (await copyText(text)) ? '✓ 복사했어요' : '복사하지 못했어요 (직접 골라 복사하세요)'; });
+  }
+  box.hidden = false;
+  btn.setAttribute('aria-expanded', 'true');
+  box.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth', block: 'nearest' });
+  const ok = await copyText(text);
+  if (tour === 'pull') { setTour('pulled'); return; }   // 안내 중에는 오른쪽 말풍선이 대신 알려 준다
+  toast({ title: ok ? '자기소개서 재료를 복사했어요' : '정리한 내용을 아래에 펼쳤어요',
+          body: ok ? '자기소개서 칸에 붙여 넣기(Ctrl+V · ⌘V)만 하면 돼요.' : '글을 직접 골라 복사해 주세요.' });
 }
 
 // 위쪽 줄 오른쪽에 오늘 날짜를 적는다
@@ -4039,38 +4703,211 @@ renderPending();
 setTlMode(tlMode);
 route();
 
-// 시작 화면: 앱을 열 때마다(브라우저 탭마다 한 번) 먼저 보여 준다.
-// 주소에 #… 가 붙어 바로 어떤 화면으로 가는 경우와, 처음 실행 마법사에서 막 넘어온 경우는 건너뛴다
-(() => {
-  const intro = $('intro');
-  const fromSetup = new URLSearchParams(location.search).has('from-setup');
-  if (sessionStorage.getItem('introSeen') || location.hash || fromSetup) return;
+var tourReady = false;   // 아래 사용법 안내 코드가 준비되기 전에 renderPending 이 먼저 불려도 괜찮게
+// ── 사용법 안내 (처음 쓰는 사람에게 한 단계씩 누를 곳을 알려 준다) ──
+// start: 시작하기 → pick: AI 분류 → upload: 파일 끌어다 놓기 → wait: AI 정리 기다리기
+// → found: 정리 끝, 홈 화면으로 → search: 포트폴리오 검색 → find: AI 기반 검색 고르기
+// → ask: 질문하기 → asking: AI 가 찾는 중 → result: 결과 읽는 법 → pull: '꺼내 쓰기' 누르기 → pulled: 복사됨
+// → kw-go: 키워드 기반 검색 버튼
+// → kw: 키워드로 골라 찾기 → home-go: 홈 화면 '워크플로우' → flow: 워크플로우 화면 설명 → done (끝 또는 건너뜀)
+let tour = localStorage.getItem('tour') || 'start';
+tourReady = true;
+const aiPick = document.querySelector('#intro-pick .pick[data-go="upload"]');
+const findPick = document.querySelector('#intro-pick .pick[data-next="intro-find"]');
+const aiSearchPick = document.querySelector('#intro-find .pick[data-go="search-ai"]');
+const flowPick = document.querySelector('#intro-pick .pick[data-go="home"]');
+document.body.append($('coach-res'));   // 오른쪽 말풍선은 화면(움직이는 .view) 밖에 두어야 화면 오른쪽에 딱 붙는다
+function coach(box, btn, on) {   // 말풍선을 켜거나 끄고, 가리키는 곳에 퍼지는 테두리를 단다
+  $(box).hidden = !on;
+  if (!btn) return;
+  btn.classList.toggle('coached', on);
+  if (on) btn.setAttribute('aria-describedby', box); else btn.removeAttribute('aria-describedby');
+}
+// 말풍선 내용 채우기: [단계, 제목, 설명, 목록?, 끝 버튼 글?]. 비어 있으면 숨긴다
+function fillCoach(box, c, wait) {
+  box.hidden = !c;
+  box.classList.toggle('wait', !!wait);
+  if (!c) return;
+  box.replaceChildren();
+  add(box, 'span', '사용법 안내 · ' + c[0]).className = 'coach-step';
+  add(box, 'b', c[1]);
+  add(box, 'span', c[2]);
+  if (c[3]) { const ul = add(box, 'ul'); for (const t of c[3]) add(ul, 'li', t); }
+  if (c[4]) {
+    const end = add(box, 'button', c[4]);
+    end.type = 'button';
+    end.className = 'coach-next';
+    end.addEventListener('click', c[5] || finishTour);
+  }
+  if (!wait) {
+    const skip = add(box, 'button', '안내 건너뛰기');
+    skip.type = 'button';
+    skip.className = 'coach-skip';
+    skip.addEventListener('click', () => setTour('done'));
+  }
+}
+function finishTour() {
+  setTour('done');
+  toast({ title: '사용법 안내를 마쳤어요 🎉',
+          body: "예시는 지웠어요. 이제 내 기록으로 써 보세요. 다시 보려면 처음 화면의 '사용법 안내'를 누르세요." });
+}
+function setTour(v) {
+  if (v === 'done' || v === 'start') { clearAiDemo(); clearDemoRec(); }
+  tour = v;
+  localStorage.setItem('tour', v);
+  renderTour();
+}
+function renderTour() {
+  coach('coach-start', $('intro-start'), tour === 'start');
+  coach('coach-pick', aiPick, tour === 'pick');
+  coach('coach-find', findPick, tour === 'search');
+  coach('coach-ai', aiSearchPick, tour === 'find');
+  // 파일 등록 화면 말풍선
+  const box = $('coach-up'), steps = {
+    upload: ['3단계', '예시 파일로 등록해 봐요',
+             "평소에는 공고문, 보고서, 감상문(PDF · 한글 · 워드 · 이미지)을 이 칸에 끌어다 놓고 '등록'을 누르면 AI가 정리해요. "
+             + "지금은 아래 버튼으로 예시 파일을 올려 보세요. 사용법 안내 중에는 실제로 저장되지 않아요."],
+    wait: ['3단계', 'AI가 정리하고 있어요…', '잠시만 기다리면 아래에 활동 유형 · 역량 · 일정이 정리된 기록이 나타나요.'],
+    found: ['3단계 끝', '✓ 등록하고 정리까지 끝났어요',
+            "오른쪽 타임라인의 예시 기록에서 AI가 정리한 활동 유형 · 역량 · 일정을 확인해 보세요 (예시 기록은 안내가 끝나면 지워져요). "
+            + "이제 홈 화면으로 가서 '포트폴리오 검색'을 눌러 정리한 활동을 찾아봐요."],
+  }[tour];
+  // AI 기반 검색 화면: 6단계 질문하기 → (찾는 중) → 7단계 결과 읽기
+  $('ai-q').classList.toggle('coached', tour === 'ask');
+  fillCoach($('coach-ask'), {
+    ask: ['6단계', "질문을 적고 '분류하기'를 눌러 보세요",
+          '위 칸에 자기소개서 문항이나 찾고 싶은 경험을 적어요. 예시 버튼을 누르면 그 문장으로 바로 찾아요.',
+          ['예: "팀원과 협업하여 문제를 해결한 경험을 서술하시오" (비워 두고 눌러도 이 질문으로 해 봐요)',
+           'AI가 질문에 필요한 역량을 먼저 고르고, 내 기록 가운데 맞는 활동을 찾아요',
+           '지금은 사용법 안내라서, 미리 준비한 예시 결과가 바로 나와요']],
+    asking: ['6단계', 'AI가 내 기록을 살펴보고 있어요…', '질문을 이해하고 맞는 활동을 고르는 중이에요. 잠시만 기다려 주세요.'],
+  }[tour], tour === 'asking');
+  // 화면 오른쪽 말풍선 (결과를 가리지 않게): 지금 보고 있는 화면에 맞는 단계만 보여 준다
+  const onSearch = !$('view-search').hidden && intro.hidden, mode = $('view-search').dataset.mode;
+  const side = {
+    result: onSearch && mode === 'ai' && ['7단계', 'AI가 찾은 결과 보는 법', '왼쪽 결과를 이렇게 읽어요.',
+      ['노란 칸: 질문에 필요한 역량', '%: 질문과 맞는 정도 (높은 순)', '보여 주는 역량: 자기소개서 근거로 쓰기 좋아요'],
+      '다음 →', () => setTour('pull')],
+    pull: onSearch && mode === 'ai' && ['7단계', "'✍ 꺼내 쓰기'를 눌러 보세요",
+      '고른 활동을 자기소개서에 바로 쓸 수 있게 정리해서 복사해 줘요.'],
+    pulled: onSearch && mode === 'ai' && ['7단계', '✓ 바로 꺼내 썼어요',
+      '정리한 활동이 자기소개서 재료로 복사됐어요. 자기소개서 칸에 붙여 넣기만 하면 돼요.',
+      ['문항 · 활동 · 보여 줄 역량 · 고른 이유가 한 번에', '상황 → 역할 → 행동 → 결과 순서의 쓰는 틀까지'],
+      '다음 →', () => setTour('kw-go')],
+    'kw-go': onSearch && mode === 'ai' && ['8단계', "오른쪽 위 '키워드 기반 검색'을 눌러 보세요",
+      'AI에게 묻는 대신, 내가 조건을 골라 찾는 방법이에요.'],
+    kw: onSearch && mode === 'kw' && ['9단계', '키워드를 눌러 골라 찾아요',
+      '왼쪽에서 조건을 직접 눌러 보세요. 고른 조건에 맞는 포트폴리오만 아래 검색 결과에 나와요.',
+      ['기간별: 그 기간에 한 활동', '활동 유형 · 핵심 역량 · 직업기초능력: 누른 분류가 붙은 활동'],
+      '다 해 봤어요 →', () => setTour('home-go')],
+    'home-go': intro.hidden && ['10단계', '준비가 됐으면 홈 화면으로',
+      "홈 화면에서 '워크플로우'를 누르면 전체 일정과 활동을 한눈에 볼 수 있어요.",
+      null, '홈 화면으로 가기 →', () => openIntro('intro-pick')],
+    flow: intro.hidden && !$('view-home').hidden && ['마지막', '워크플로우: 한눈에 모아 봐요',
+      '지금까지 올리고 물어본 내용을 이 화면에 모아 요약해 줘요.',
+      ['숫자 카드: 전체 기록과 진행 상황', '활동 유형 · 핵심 역량: 내 활동이 어디에 많은지',
+       '최근 AI 검색: 방금 물어본 질문과 AI가 고른 활동'],
+      '안내 마치기'],
+  }[tour];
+  document.body.classList.toggle('coach-side', !!side);
+  $('card-last-ask').classList.toggle('coached', !!side && tour === 'flow');
+  fillCoach($('coach-res'), side);
+  $('to-search-kw').classList.toggle('coached', !!side && tour === 'kw-go');
+  const firstPull = document.querySelector('#ai-results .pull-btn');
+  if (firstPull) firstPull.classList.toggle('coached', !!side && tour === 'pull');
+  $('card-search').classList.toggle('coached', !!side && tour === 'kw');
+  coach('coach-flow', flowPick, tour === 'home-go');
+
+  // 파일을 끌어다 놓아 모아 두면, 끌어다 놓는 칸 대신 '등록' 버튼을 가리킨다
+  const staged = tour === 'upload' && pending.length > 0;
+  $('drop').classList.toggle('coached', tour === 'upload' && !staged);
+  coach('coach-reg', $('register'), staged);
+  if (staged) $('coach-reg-text').textContent =
+    `올린 파일 ${pending.length}개가 위에 모였어요. '등록 (${pending.length}개)'를 누르면 AI가 활동 유형 · 역량 · 일정을 정리해요. `
+    + '(사용법 안내 중이라 실제로 저장되지는 않아요)';
+  box.hidden = !steps || staged;
+  box.classList.toggle('wait', tour === 'wait');
+  if (!steps) return;
+  box.replaceChildren();
+  add(box, 'span', '사용법 안내 · ' + steps[0]).className = 'coach-step';
+  add(box, 'b', steps[1]);
+  add(box, 'span', steps[2]);
+  if (tour === 'upload') {
+    const demo = add(box, 'button', '예시 파일 올리기');
+    demo.type = 'button';
+    demo.className = 'coach-next';
+    demo.addEventListener('click', demoStage);
+  }
+  if (tour === 'found') {
+    const next = add(box, 'button', '홈 화면으로 가기 →');
+    next.type = 'button';
+    next.className = 'coach-next';
+    next.addEventListener('click', () => { setTour('search'); openIntro('intro-pick'); });
+  }
+  const skip = add(box, 'button', '안내 건너뛰기');
+  skip.type = 'button';
+  skip.className = 'coach-skip';
+  skip.addEventListener('click', () => setTour('done'));
+}
+
+// ── 메인 화면(시작 화면): 앱을 열면 먼저 '무엇을 할까요?' 고르는 창을 보여 준다.
+//    처음 쓰는 사람에게만 그 앞의 '시작하기' 화면부터 보여 준다.
+//    주소에 #… 가 붙어 바로 어떤 화면으로 가는 경우는 건너뛴다. 오른쪽 위 로고를 누르면 다시 연다
+const intro = $('intro');
+const INTRO_STEPS = ['intro-hero', 'intro-pick', 'intro-find'];
+function introStep(id) {   // 시작하기 → 고르는 창 → (포트폴리오 검색) AI 기반 · 키워드 기반
+  for (const s of INTRO_STEPS) $(s).hidden = s !== id;
+  $('tour-btn').hidden = id !== 'intro-hero';   // '사용법 안내' 버튼은 시작 화면에서만
+  ($(id).querySelector('.pick.coached') || $(id).querySelector('.pick') || $('intro-start')).focus();
+}
+function openIntro(id) {
+  intro.classList.remove('leave');
   intro.hidden = false;
-  $('intro-start').focus();
-  const leave = then => {
-    sessionStorage.setItem('introSeen', '1');
-    intro.classList.add('leave');
-    setTimeout(() => { intro.hidden = true; }, calm.matches ? 0 : 450);
-    then();
-  };
-  // 시작하기 → 고르는 창 (워크플로우 · AI 분류 · AI 검색)
-  // 포트폴리오 검색 → 한 번 더 고르는 창 (AI 기반 검색 · 키워드 기반 검색)
-  const steps = ['intro-hero', 'intro-pick', 'intro-find'];
-  const step = id => {
-    for (const s of steps) $(s).hidden = s !== id;
-    ($(id).querySelector('.pick') || $('intro-start')).focus();
-  };
-  $('intro-start').addEventListener('click', () => step('intro-pick'));
-  intro.querySelectorAll('[data-next]').forEach(b => b.addEventListener('click', () => step(b.dataset.next)));
-  intro.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', () => step(b.dataset.back)));
-  intro.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => leave(() => {
-    const go = b.dataset.go;
-    setView(go);
-    window.scrollTo(0, 0);
-    const first = go === 'search-ai' ? $('ai-q') : go === 'search-kw' ? $('card-search').querySelector('input, select') : null;
-    if (first) setTimeout(() => first.focus(), 50);
-  })));
-})();
+  renderTour();
+  window.scrollTo(0, 0);
+  introStep(id);
+}
+function leaveIntro(then) {
+  intro.classList.add('leave');
+  setTimeout(() => { intro.hidden = true; renderTour(); }, calm.matches ? 0 : 450);
+  then();
+}
+$('intro-start').addEventListener('click', () => {
+  if (tour === 'start') setTour('pick');
+  introStep('intro-pick');
+});
+aiPick.addEventListener('click', () => { if (tour === 'pick') setTour('upload'); });
+findPick.addEventListener('click', () => { if (tour === 'search') setTour('find'); });
+flowPick.addEventListener('click', () => { if (tour === 'home-go') setTour('flow'); });   // 10단계: 워크플로우 → 마지막 설명
+$('to-search-kw').addEventListener('click', () => { if (tour === 'kw-go') setTour('kw'); });
+// 5단계: AI 기반 검색을 고르면 그 화면에서 쓰는 법을 이어서 안내한다 (키워드 기반 검색을 고르면 여기서 끝)
+for (const b of document.querySelectorAll('#intro-find .pick[data-go]')) b.addEventListener('click', () => {
+  if (tour !== 'find') return;
+  if (b === aiSearchPick) setTour('ask'); else finishTour();
+});
+intro.querySelectorAll('.coach-skip').forEach(b => b.addEventListener('click', () => setTour('done')));
+$('coach-reg').querySelector('.coach-skip').addEventListener('click', () => setTour('done'));
+$('tour-btn').addEventListener('click', () => { setTour('start'); introStep('intro-hero'); });   // 사용법 안내 처음부터
+intro.querySelectorAll('[data-next]').forEach(b => b.addEventListener('click', () => introStep(b.dataset.next)));
+intro.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', () => introStep(b.dataset.back)));
+intro.querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => leaveIntro(() => {
+  const go = b.dataset.go;
+  setView(go);
+  window.scrollTo(0, 0);
+  const first = go === 'upload' && tour === 'upload' ? $('pick')
+              : go === 'search-ai' ? $('ai-q') : go === 'search-kw' ? $('card-search').querySelector('input, select') : null;
+  if (first) setTimeout(() => first.focus(), 50);
+})));
+renderTour();
+renderLastAsk();
+// 안내 중이면 그 단계 화면으로 연다
+const tourAt = { start: 'intro-hero', pick: 'intro-pick', search: 'intro-pick', find: 'intro-find', 'home-go': 'intro-pick' }[tour];
+if (['ask', 'asking', 'result', 'pull', 'pulled', 'kw-go', 'kw'].includes(tour)) {   // 검색 안내 중이면 그 화면으로
+  if (['asking', 'result', 'pull', 'pulled'].includes(tour)) setTour('ask');   // 예시 결과는 새로 고치면 사라지니 다시 묻기부터
+  if (!location.hash) showView(tour === 'kw' ? 'search-kw' : 'search-ai');
+} else if (tour === 'flow') {
+  if (location.hash) setView('home');   // 마지막 설명은 워크플로우 화면에서
+} else if (!location.hash || tourAt) openIntro(tourAt || 'intro-pick');
 refresh();
 loadSchedules();
 </script>
@@ -4102,4 +4939,4 @@ def startup() -> None:
 
 if __name__ == "__main__":
     startup()
-    app.run(host="127.0.0.1", port=5000)
+    app.run(host="0.0.0.0", port=5000)   # 다른 컴퓨터는 '같은 네트워크에 공개' 를 켰을 때만 들어온다 (share.py)

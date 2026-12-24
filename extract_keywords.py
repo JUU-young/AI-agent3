@@ -413,8 +413,146 @@ def extract_pptx(path: Path, ocr: bool = True) -> str:
     return text
 
 
+HWP_EXT = {".hwp", ".hwpx"}
+HWP_OCR_MAX = 10   # 글자 없는 한글 문서에서 Qwen 으로 읽을 그림 수 상한
+HWP_PARA_TEXT = 67  # HWP 5.0 문단 글자 기록 번호 (HWPTAG_BEGIN 16 + 51)
+# 문단 글자 속 제어 문자: 이 번호들은 뒤의 7칸과 함께 8칸(16바이트)을 차지한다 (표·그림·각주 같은 개체 자리)
+HWP_PUA = re.compile("[\ue000-\uf8ff\U000f0000-\U0010ffff\ufffd]")   # 한컴 전용 기호 · 깨진 글자
+HWP_WIDE_CTRL = {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23}
+
+
+def _hwp_para(data: bytes) -> str:
+    """HWP 문단 글자 기록(UTF-16) 에서 제어 문자를 걸러 낸 글자"""
+    out, i, n = bytearray(), 0, len(data) // 2
+    while i < n:
+        c = data[2 * i] | data[2 * i + 1] << 8
+        if c >= 32:
+            out += data[2 * i:2 * i + 2]; i += 1
+        elif c in HWP_WIDE_CTRL:
+            if c == 9:
+                out += b"\t\x00"
+            i += 8
+        else:
+            if c in (10, 13):
+                out += b"\n\x00"
+            i += 1
+    # 두 칸짜리 글자(이모지 등)는 합쳐서 읽고, 한컴 전용 기호(사용자 정의 영역)는 뺀다
+    return HWP_PUA.sub("", out.decode("utf-16-le", "replace"))
+
+
+def _hwp_records(data: bytes):
+    """HWP 본문 기록을 (번호, 내용) 으로 하나씩 꺼낸다. 머리 4바이트: 번호 10비트 · 깊이 10비트 · 길이 12비트"""
+    pos, end = 0, len(data)
+    while pos + 4 <= end:
+        head = int.from_bytes(data[pos:pos + 4], "little")
+        tag, size = head & 0x3FF, head >> 20
+        pos += 4
+        if size == 0xFFF:   # 4095 바이트 넘는 기록은 길이를 뒤 4바이트에 따로 적는다
+            size = int.from_bytes(data[pos:pos + 4], "little")
+            pos += 4
+        yield tag, data[pos:pos + size]
+        pos += size
+
+
+def extract_hwp(path: Path, ocr: bool = True) -> str:
+    """HWP(한글 97 이후 5.0 형식): 한컴오피스 없이 본문 글자를 직접 읽는다 (표 안 글자 포함).
+
+    배포용(읽기 전용) 문서처럼 본문이 잠겨 있으면 미리 보기 글자라도 쓴다.
+    글자가 거의 없으면(그림으로 만든 문서) 문서 속 그림을 Qwen 으로 읽는다.
+    """
+    import olefile
+    import zlib
+
+    if not olefile.isOleFile(str(path)):
+        raise ValueError("한글 5.0 형식(.hwp)이 아닙니다. 아주 오래된 한글 문서면 한글에서 .hwpx 로 다시 저장해 주세요")
+    with olefile.OleFileIO(str(path)) as ole:
+        head = ole.openstream("FileHeader").read()
+        flags = int.from_bytes(head[36:40], "little") if len(head) >= 40 else 0
+        if flags & 2:
+            raise ValueError("암호가 걸린 한글 문서는 읽을 수 없습니다. 암호를 풀고 다시 저장해 주세요")
+        packed = bool(flags & 1)
+
+        def stream(name):
+            data = ole.openstream(name).read()
+            if packed:
+                try:
+                    return zlib.decompress(data, -15)
+                except zlib.error:
+                    pass
+            return data
+
+        def numbered(prefix):
+            names = ["/".join(e) for e in ole.listdir() if len(e) == 2 and e[0] == prefix]
+            return sorted(names, key=lambda s: int(re.sub(r"\D", "", s.split("/")[1]) or 0))
+
+        parts = []
+        if not flags & 4:   # 배포용 문서는 BodyText 대신 잠긴 ViewText 만 있다
+            for name in numbered("BodyText"):
+                for tag, rec in _hwp_records(stream(name)):
+                    if tag == HWP_PARA_TEXT:
+                        line = _hwp_para(rec).strip()
+                        if line:
+                            parts.append(line)
+        text = "\n".join(parts).strip()
+        if not text and ole.exists("PrvText"):   # 미리 보기 글자 (앞부분 일부만 들어 있다)
+            text = ole.openstream("PrvText").read().decode("utf-16-le", "ignore").replace("\r", "").strip()
+        if ocr and len(text) < 50:
+            read = []
+            for name in numbered("BinData")[:HWP_OCR_MAX]:
+                if Path(name).suffix.lower() not in IMAGE_EXT | {".gif"}:
+                    continue
+                try:
+                    read.append(ocr_image(stream(name)))
+                except Exception:
+                    continue
+            text = "\n".join([text, *read]).strip()
+    return text
+
+
+def extract_hwpx(path: Path, ocr: bool = True) -> str:
+    """HWPX(한글 2014 이후 기본 형식): 압축 파일 안 Contents/section*.xml 의 글자를 문단마다 모은다"""
+    import zipfile
+    import xml.etree.ElementTree as ET
+
+    def local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        sections = sorted((n for n in names if re.fullmatch(r"Contents/section\d+\.xml", n)),
+                          key=lambda n: int(re.sub(r"\D", "", n)))
+        if not sections:
+            raise ValueError("HWPX 본문을 찾지 못했습니다. 한글에서 다시 저장해 주세요")
+        lines = []
+        for name in sections:
+            buf = []
+            for el in ET.fromstring(z.read(name)).iter():
+                kind = local(el.tag)
+                if kind == "p" and buf:            # 새 문단이 시작되면 앞 문단을 한 줄로
+                    lines.append("".join(buf)); buf = []
+                elif kind == "t":                  # 글자. 안쪽 <tab/> 같은 표시는 칸 띄우기로
+                    buf.append(el.text or "")
+                    for child in el:
+                        buf.append(("\t" if local(child.tag) == "tab" else "") + (child.tail or ""))
+            if buf:
+                lines.append("".join(buf))
+        text = HWP_PUA.sub("", "\n".join(l.strip() for l in lines if l.strip()))
+        if not text and "Preview/PrvText.txt" in names:
+            text = z.read("Preview/PrvText.txt").decode("utf-8", "ignore").strip()
+        if ocr and len(text) < 50:
+            read = []
+            pics = [n for n in names if n.startswith("BinData/") and Path(n).suffix.lower() in IMAGE_EXT | {".gif"}]
+            for name in pics[:HWP_OCR_MAX]:
+                try:
+                    read.append(ocr_image(z.read(name)))
+                except Exception:
+                    continue
+            text = "\n".join([text, *read]).strip()
+    return text
+
+
 def extract_text(path: Path, ocr: bool = True) -> str:
-    """파일의 글자. ocr=False 면 그림 속 글자를 읽는(오래 걸리는) 단계를 건너뛴다 — 스캔 PDF · 그림만 있는 PPTX 는 빈 글자"""
+    """파일의 글자. ocr=False 면 그림 속 글자를 읽는(오래 걸리는) 단계를 건너뛴다 — 스캔 PDF · 그림만 있는 PPTX·한글 문서는 빈 글자"""
     ext = path.suffix.lower()
     if ext == ".pdf":
         return extract_pdf(path, ocr)
@@ -422,6 +560,10 @@ def extract_text(path: Path, ocr: bool = True) -> str:
         return extract_docx(path)
     if ext == ".pptx":
         return extract_pptx(path, ocr)
+    if ext == ".hwp":
+        return extract_hwp(path, ocr)
+    if ext == ".hwpx":
+        return extract_hwpx(path, ocr)
     if ext in IMAGE_EXT:
         return ocr_image(str(path))
     if ext in TEXT_EXT:
@@ -431,7 +573,7 @@ def extract_text(path: Path, ocr: bool = True) -> str:
                 return data.decode(enc).strip()
             except UnicodeDecodeError:
                 continue
-    raise ValueError(f"지원하지 않는 형식입니다: {ext} (PDF, DOCX, PPTX, TXT, 이미지만 가능)")
+    raise ValueError(f"지원하지 않는 형식입니다: {ext} (PDF, DOCX, PPTX, HWP, HWPX, TXT, 이미지만 가능)")
 
 
 # ───────── 2) 정리 (형태소 분석 + 정규식 + 단서 사전) ─────────
@@ -1415,7 +1557,7 @@ def reclassify() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="문서·이미지에서 프로그램 정보·활동 유형·핵심 역량을 뽑아 자동 기록하고 묶어서 출력")
-    ap.add_argument("files", nargs="*", help="PDF, DOCX, PPTX, TXT, 이미지 파일. 없으면 저장된 기록만 출력")
+    ap.add_argument("files", nargs="*", help="PDF, DOCX, PPTX, HWP, HWPX, TXT, 이미지 파일. 없으면 저장된 기록만 출력")
     ap.add_argument("--by", choices=["date", "grade", "type", "skill"], default="date",
                     help="묶는 기준: date(날짜) grade(학년·학기) type(활동 유형) skill(핵심 역량)")
     ap.add_argument("--admission", type=int, metavar="연도", help="입학 연도 (예: 2023). 한 번 넣으면 기억합니다")

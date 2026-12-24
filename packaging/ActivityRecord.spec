@@ -12,7 +12,7 @@ datas = []
 for path in (ROOT / "static").rglob("*"):
     if path.is_file() and (include_fonts or "fonts" not in path.parts):
         datas.append((str(path), str(path.parent.relative_to(ROOT))))
-binaries, hiddenimports = [], ["app", "setup_wizard", "extract_keywords", "pystray._win32"]
+binaries, hiddenimports = [], ["app", "setup_wizard", "extract_keywords", "share", "segno", "olefile", "pystray._win32"]
 for pkg in ("kiwipiepy", "kiwipiepy_model", "pypdfium2", "pypdfium2_raw"):
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hiddenimports += h

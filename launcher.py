@@ -59,7 +59,7 @@ def free_port() -> int:
     for port in PORTS:
         with socket.socket() as s:
             try:
-                s.bind(("127.0.0.1", port))
+                s.bind(("0.0.0.0", port))
                 return port
             except OSError:
                 continue
@@ -102,7 +102,7 @@ def main() -> int:
     threading.Thread(target=setup_wizard.start_ollama, daemon=True).start()   # 설치돼 있는데 꺼져 있으면 켠다
 
     port = free_port()
-    server = make_server("127.0.0.1", port, web.app, threaded=True)
+    server = make_server("0.0.0.0", port, web.app, threaded=True)   # 다른 컴퓨터는 '같은 네트워크에 공개' 를 켰을 때만 (share.py)
     STATE.write_text(json.dumps({"port": port, "pid": os.getpid()}), encoding="utf-8")
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
