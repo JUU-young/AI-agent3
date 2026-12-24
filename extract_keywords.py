@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""문서·이미지 → 프로그램 이름 / 날짜 / 분야 키워드 / 활동 유형 3개 / 핵심 역량 3개 / 직업기초능력 3개 / 내용 을 뽑아 자동 기록
+"""문서·이미지 → 프로그램 이름 / 날짜 / 분야 키워드 / 활동 유형 3개 / 직업기초능력 3개 / 내용 을 뽑아 자동 기록
 (무료, 전부 내 컴퓨터에서 실행. 단서 단어 사전 + 문장의 뜻을 숫자로 바꾸는 임베딩 모델로 분류하고 검색합니다)
 
 1) 저장할 때(색인): 활동의 제목·내용을 임베딩 모델(multilingual-e5-small)로 숫자 벡터로 바꿔 activities.json 에
-   같이 저장한다. 활동 유형·핵심 역량·직업기초능력은 '단어 사전 점수 50% + 분류 설명 문장과의 의미 유사도 50%' 로 상위 3개.
+   같이 저장한다. 활동 유형·직업기초능력은 '단어 사전 점수 50% + 분류 설명 문장과의 의미 유사도 50%' 로 상위 3개.
 2) 문항으로 찾을 때(--ask): 문항도 벡터로 바꿔 활동들과 비교한다. 연관성 = 의미 유사도 75% + 키워드 일치(BM25) 25%.
 3) 판단 루프: 연관성 50% 이상인 활동이 2건 미만이면 스스로 다음 단계를 밟는다
-   (문항에서 역량 뽑기 → 비슷한 말로 넓히기 → 그래도 없으면 '관련 활동이 부족해요').
+   (문항에서 직업기초능력 뽑기 → 비슷한 말로 넓히기 → 그래도 없으면 '관련 활동이 부족해요').
 
 설치:
     pip install -r requirements.txt   (AI 는 Ollama 가 맡는다:  ollama pull qwen3.5:4b  ·  ollama pull qwen3-embedding:0.6b)
@@ -18,7 +18,7 @@
     python extract_keywords.py                         저장된 전체를 날짜별로 출력
     python extract_keywords.py --by grade              학년·학기별로 묶어 출력 (입학 연도 필요)
     python extract_keywords.py --by type               활동 유형별로 묶어 출력
-    python extract_keywords.py --by skill              핵심 역량별로 묶어 출력
+    python extract_keywords.py --by ncs                직업기초능력별로 묶어 출력
     python extract_keywords.py --admission 2023        입학 연도 저장 (한 번만 하면 기억)
     python extract_keywords.py -k AI                   'AI' 가 들어간 것만 출력
     python extract_keywords.py --remove 파일이름        기록에서 빼기
@@ -52,7 +52,7 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 TEXT_EXT = {".txt", ".md", ".csv"}
 
 # 'OO: ...' 형태라 제목·내용·키워드에서 빼는 줄
-LABEL_LINE = re.compile(r"^[\W_]*([가-힣]{1,4}\s*)?(일시|장소|기간|일자|문의|대상|주최|주관|접수|연락처|담당|신청\s*방법)\s*[:：]")
+LABEL_LINE = re.compile(r"^[\W_]*([가-힣]{1,4}\s*)?(일시|장소|기간|일자|문의|대상|주최|주관|접수|연락처|담당|신청\s*방법|발표자|작성자|제출자|성명|이름|학번|소속|학과|지도\s*교수)\s*[:：]")
 
 # 검색 키워드로 쓸모없는 흔한 명사들 (결과가 아쉬우면 여기에 추가)
 STOPWORDS = {
@@ -77,23 +77,8 @@ ACTIVITY_TYPES = {
 }
 OTHER_TYPE = "기타"                                       # 위 어디에도 단서가 없을 때
 
-CORE_SKILLS = {
-    "직무 전문성": ["전공", "직무", "전문", "기술", "자격증", "실무", "설계", "구현", "분석", "툴", "프로그램"],
-    "문제해결능력": ["문제", "해결", "원인", "개선", "오류", "버그", "최적화", "해결책", "대안", "향상", "단축"],
-    "협업능력": ["팀", "협업", "협력", "함께", "공동", "역할 분담", "팀원", "조율", "갈등"],
-    "의사소통능력": ["소통", "발표", "설득", "회의", "토론", "피드백", "공유", "인터뷰", "보고", "멘토링"],
-    "리더십": ["팀장", "리더", "회장", "대표", "총괄", "이끌", "주도", "운영진", "기획", "의사결정"],
-    "책임감 및 성실성": ["책임", "성실", "꾸준", "매주", "매일", "마감", "기한", "출석", "개근", "완수", "지속"],
-    "도전정신": ["도전", "처음", "새로운", "시도", "창업", "재도전", "극복", "목표", "수상"],
-    "창의성": ["아이디어", "창의", "독창", "참신", "기획", "디자인", "새로운 방식", "아이디어톤"],
-    "자기관리능력": ["계획", "일정", "시간 관리", "자기계발", "습관", "루틴", "병행", "학습"],
-    "적응력 및 끈기": ["적응", "끈기", "인내", "포기하지", "끝까지", "어려움", "낯선", "버티", "장기간"],
-    "AI 활용 능력": ["ai", "인공지능", "챗gpt", "chatgpt", "gpt", "llm", "생성형", "프롬프트", "머신러닝", "딥러닝", "자동화"],
-    "데이터 분석 능력": ["데이터", "분석", "통계", "시각화", "엑셀", "sql", "판다스", "pandas", "지표", "대시보드", "크롤링"],
-}
-
 # ───────── 분류 설명 문장 (활동의 '뜻' 이 이 문장과 얼마나 비슷한지가 분류 점수의 절반. 자유롭게 고치세요) ─────────
-# 단어 사전에 없는 표현도 잡으려는 것: '리더십' 이라는 말이 없어도 "팀장을 맡아 일정을 조율했다" 면 리더십과 뜻이 가깝다
+# 단어 사전에 없는 표현도 잡으려는 것: '봉사' 라는 말이 없어도 "아이들에게 무료로 공부를 가르쳤다" 면 봉사활동과 뜻이 가깝다
 TYPE_HINTS = {
     "전공 및 학업": "전공 수업을 듣고 과제와 시험을 준비하며 학점을 관리한 학업 활동",
     "프로젝트 및 캡스톤디자인": "팀을 이루어 주제를 정하고 설계부터 구현까지 결과물을 만들어 낸 프로젝트나 캡스톤디자인, 졸업작품",
@@ -105,20 +90,6 @@ TYPE_HINTS = {
     "봉사활동": "대가 없이 다른 사람을 돕는 봉사활동이나 교육봉사, 재능기부, 나눔 활동",
     "자격증 및 교육": "자격증이나 어학 점수를 취득하고, 교육 과정·연수·특강을 듣고 수료한 활동",
     "AI 활용 및 개발 활동": "인공지능이나 생성형 AI를 활용하거나, 코딩으로 프로그램·앱·웹 서비스를 개발한 활동",
-}
-SKILL_HINTS = {
-    "직무 전문성": "전공 지식과 기술을 익혀 실무에 쓸 수 있는 전문성을 쌓은 경험",
-    "문제해결능력": "문제의 원인을 찾아 분석하고 해결책을 만들어 상황을 개선한 경험",
-    "협업능력": "팀원들과 역할을 나누고 서로 도우며 함께 목표를 이룬 경험",
-    "의사소통능력": "발표하거나 회의에서 의견을 나누고, 상대를 설득하거나 피드백을 주고받은 경험",
-    "리더십": "팀장이나 대표를 맡아 구성원을 이끌고 일정과 역할을 조율하며 결정을 내린 경험",
-    "책임감 및 성실성": "맡은 일을 기한 안에 끝까지 해내고 꾸준히 빠짐없이 참여한 경험",
-    "도전정신": "해 보지 않은 새로운 일에 스스로 도전하고 어려움을 이겨 내며 목표를 이룬 경험",
-    "창의성": "새로운 아이디어를 내고 남다른 방식으로 기획하거나 만들어 본 경험",
-    "자기관리능력": "스스로 계획을 세우고 시간을 관리하며 꾸준히 배우고 자기계발을 한 경험",
-    "적응력 및 끈기": "낯선 환경에 적응하고 힘든 상황에서도 포기하지 않고 오랫동안 버텨 낸 경험",
-    "AI 활용 능력": "챗GPT 같은 생성형 AI나 인공지능 도구를 써서 일을 더 잘하거나 자동화한 경험",
-    "데이터 분석 능력": "데이터를 모으고 통계와 시각화로 분석해 의미 있는 결과를 찾아낸 경험",
 }
 # ───────── 직업기초능력 (NCS 10개 영역 · 34개 하위능력). 분류는 하위능력으로 붙이고, 영역은 묶어 볼 때 쓴다 ─────────
 NCS_AREAS = {
@@ -211,6 +182,10 @@ CLUE_WEIGHT = 0.5                                         # 분류 점수 = 단�
 
 # ───────── Qwen (문서를 읽고 키워드 · 분류를 직접 고름. 못 쓰면 위의 단어 사전 + 의미 유사도 방식으로 돌아감) ─────────
 QWEN = os.getenv("QWEN", "on").lower() not in ("off", "0", "false", "no")   # QWEN=off 면 Qwen 을 쓰지 않음
+# 등록(파일 분석)할 때도 Qwen 을 쓸지. 기본은 끔: 사양이 낮은 컴퓨터에서는 등록이 수십 초씩 걸려서,
+# 등록은 단어 사전 + 임베딩으로 빠르게 하고 Qwen 은 AI 검색(--ask, 웹의 AI 기반 검색)과 --reclassify 에만 쓴다.
+# QWEN_CLASSIFY=on 이면 예전처럼 등록할 때 Qwen 이 이름 · 요약 · 분류 · 묶기 · 이미지 글자 읽기를 맡는다
+QWEN_CLASSIFY = QWEN and os.getenv("QWEN_CLASSIFY", "off").lower() in ("on", "1", "true", "yes")
 QWEN_BASE_URL = os.getenv("QWEN_BASE_URL", "http://localhost:11434/v1").rstrip("/")   # OpenAI 호환 주소
 QWEN_MODEL = os.getenv("QWEN_MODEL", "qwen3.5:4b")
 QWEN_API_KEY = os.getenv("QWEN_API_KEY", "ollama")
@@ -238,7 +213,7 @@ SIM_LOW, SIM_HIGH = next((r for k, r in SIM_RANGE.items() if k in EMBED_MODEL), 
 RELEVANT = 50                                             # 연관성이 이 값(%) 이상이면 '관련 있는 활동' 으로 센다
 ENOUGH = 2                                                # 관련 있는 활동이 이만큼 있으면 충분하다고 판단한다
 TOP_N = 5                                                 # 보여 줄 활동 수
-TAG_BONUS = 15                                            # 문항이 묻는 역량이 활동에 붙어 있으면 더하는 점수(%p)
+TAG_BONUS = 15                                            # 문항이 묻는 직업기초능력이 활동에 붙어 있으면 더하는 점수(%p)
 # 문항에 늘 나오는 말이라 키워드 비교에서 빼는 낱말
 ASK_STOPWORDS = {"경험", "사례", "서술", "설명", "작성", "구체", "구체적", "본인", "자신", "무엇", "이유"}
 # 문항의 낱말 → 비슷한 말 (3단계에서 검색을 넓힐 때 쓴다. 자유롭게 추가하세요)
@@ -283,8 +258,16 @@ _reader = None
 
 
 def ocr_image(path_or_bytes) -> str:
-    """이미지 속 글자를 읽는다. 기본은 Qwen(이미지를 읽을 수 있는 모델)에 맡기고, 안 되면 EasyOCR (설치했을 때만)"""
+    """이미지 속 글자를 읽는다. QWEN_CLASSIFY=on 이면 Qwen(이미지를 읽을 수 있는 모델) 먼저, 아니면 EasyOCR 먼저"""
     data = path_or_bytes if isinstance(path_or_bytes, bytes) else Path(path_or_bytes).read_bytes()
+    if not QWEN_CLASSIFY:   # 빠르게: EasyOCR 먼저, 설치돼 있지 않을 때만 Qwen
+        try:
+            return easyocr_image(data)
+        except RuntimeError:
+            text = qwen_ocr(data)
+            if text is not None:
+                return text
+            raise
     text = qwen_ocr(data)
     if text is not None:
         return text
@@ -682,12 +665,34 @@ LEADING_DATE = re.compile(r"^\s*20\d{2}\s*[.\-/년]\s*\d{1,2}\s*[.\-/월]\s*\d{1
                           r"(\s*[~∼\-]\s*(\d{1,2}\s*[.\-/월]\s*)?\d{1,2}\s*일?)?\s*")
 
 
+# 제목 줄 앞뒤에 붙는, 프로그램 이름이 아닌 말: '(붙임1)', '참가자 모집 안내', '선발공고문', '참여 감상문' 같은 것
+TITLE_HEAD = re.compile(r"^\s*[\[(（【<]\s*(?:붙임|별첨|첨부)\s*\d*\s*[\])）】>]\s*")
+TITLE_TAIL = re.compile(
+    r"[\s\-–:·,]*(?:(?:참가자|참여자|수강생|교육생|대상자|학생|팀)\s*)?"
+    r"(?:(?:추가\s*|재\s*)?(?:모집|선발|신청|참가|참여|접수|운영)\s*)?"
+    r"(?:안내문?|공고문?|요강|알림|계획서?|신청서|지원서|감상문|소감문|후기|결과\s*보고서|보고서)\s*$")
+TITLE_TAIL_RECRUIT = re.compile(r"[\s\-–:·,]*(?:(?:참가자|참여자|수강생|교육생|대상자)\s*)?(?:추가\s*|재\s*)?(?:모집|선발)\s*$")
+CONTACT_LINE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|https?://|www\.|\b\d{2,4}[-.)\s]\d{3,4}[-.\s]\d{4}\b")
+NOTICE_NO = re.compile(r"공고\s*(?:제\s*)?\d{2,4}\s*[-–]\s*\d+\s*호")   # '강원특별자치도 공고 제2026-1785호'
+
+
+def program_name(title: str) -> str:
+    """제목 줄에서 프로그램(활동) 이름만 남긴다: '창의.융합 G-bridge 교육 참가자 모집 안내' → '창의.융합 G-bridge 교육'"""
+    name = TITLE_HEAD.sub("", title).strip()
+    short = TITLE_TAIL_RECRUIT.sub("", TITLE_TAIL.sub("", name)).strip(" -–:·,")
+    return short if len(short) >= 4 else name
+
+
 def find_title(text: str) -> str:
     for line in text.splitlines():
         line = LEADING_DATE.sub("", re.sub(r"\s+", " ", line).strip())
         if len(line) < 4 or re.fullmatch(r"[\d\s.:~\-/()년월일]+", line) or LABEL_LINE.match(line):
             continue
-        return line[:40]
+        if NOTICE_NO.search(line) and len(line) <= 30:   # 공고 번호만 적힌 줄은 제목이 아니다
+            continue
+        if CONTACT_LINE.search(line):   # 이메일 · 웹 주소 · 전화번호 줄도 제목이 아니다
+            continue
+        return program_name(line)[:40]
     return "(제목 없음)"
 
 
@@ -912,7 +917,7 @@ def clean(values, allowed=None, n: int = 3) -> list[str]:
 
 
 def qwen_classify(text: str, title: str) -> dict | None:
-    """Qwen 이 문서를 읽고 분야 키워드 3개와 활동 유형 · 핵심 역량 · 직업기초능력을 고른다.
+    """Qwen 이 문서를 읽고 분야 키워드 3개와 활동 유형 · 직업기초능력을 고른다.
 
     어떤 종류의 문서(공고문 · 안내문 · 감상문 · 보고서 · 수료증 · 포스터 OCR 등)든 '학생의 활동' 을 파악하게 한다.
     분류는 JSON 스키마의 enum 으로 묶어, 사전에 있는 이름만 나오게 한다 (지어낸 분류가 섞이지 않음).
@@ -923,7 +928,6 @@ def qwen_classify(text: str, title: str) -> dict | None:
     types = list(ACTIVITY_TYPES) + [OTHER_TYPE]
     lines = ["[활동 유형]"] + [f"- {n}: {TYPE_HINTS.get(n, n)}" for n in ACTIVITY_TYPES]
     lines += [f"- {OTHER_TYPE}: 위 어디에도 맞지 않을 때만"]
-    lines += ["", "[핵심 역량]"] + [f"- {n}: {SKILL_HINTS.get(n, n)}" for n in CORE_SKILLS]
     lines += ["", "[직업기초능력 하위능력] (괄호 안은 영역)"]
     lines += [f"- {n} ({area}): {NCS_HINTS[n]}" for area, subs in NCS_AREAS.items() for n in subs]
     prompt = (
@@ -932,32 +936,41 @@ def qwen_classify(text: str, title: str) -> dict | None:
         "문서가 말하는 '학생이 참여하는(또는 참여한) 활동' 이 무엇인지 먼저 파악한 뒤 다음을 골라 줘.\n"
         "0) activity: 학생이 무엇을 하는(한) 활동인지, 어떤 역할로 무엇을 어떻게 하는지 한두 문장 요약. "
         "아래 고르기는 이 요약을 바탕으로 한다\n"
+        "name: 이 활동(프로그램 · 행사 · 대회 · 교육 · 봉사)의 이름. 문서에 적힌 정식 이름을 쓰되 '참가자 모집 안내' "
+        "'선발 공고' '공고 제OOO호' '신청서' '감상문' 같은 문서 종류를 나타내는 말은 빼고 활동 이름만, 40자 이내로. "
+        "예: '2026 동계 단기 한국어연수과정 서포터즈 선발공고문' → '2026 동계 단기 한국어연수과정 서포터즈'\n"
         "1) keywords: 활동의 분야 · 주제를 나타내는 짧은 명사 3개. 기관 · 학교 이름, 날짜, "
         "'안내' '모집' '교육' '프로그램' 같은 일반적인 말은 빼고, 문서 내용에 근거한 말로.\n"
         "2) types: [활동 유형] 에서 1~3개\n"
-        "3) skills: 이 활동으로 기르거나 보여 줄 수 있는 [핵심 역량] 1~3개\n"
-        "4) ncs: 이 활동과 관련된 [직업기초능력 하위능력] 1~3개\n"
+        "3) ncs: 이 활동으로 기르거나 보여 줄 수 있는 [직업기초능력 하위능력] 1~3개\n"
         "관련이 분명한 것만, 관련이 큰 순서로 고르고, 목록의 이름을 그대로 써.\n\n"
         + "\n".join(lines)
         + f"\n\n문서 제목(추정): {title}\n문서:\n{text[:QWEN_TEXT_MAX]}"
     )
     pick = lambda names: {"type": "array", "items": {"type": "string", "enum": names}, "minItems": 1, "maxItems": 3}
-    schema = {"type": "object", "required": ["activity", "keywords", "types", "skills", "ncs"], "properties": {
+    schema = {"type": "object", "required": ["activity", "name", "keywords", "types", "ncs"], "properties": {
         "activity": {"type": "string"},   # 먼저 요약하게 하면 작은 모델도 분류를 더 잘 고른다
+        "name": {"type": "string"},
         "keywords": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 3},
-        "types": pick(types), "skills": pick(list(CORE_SKILLS)), "ncs": pick(list(NCS_SKILLS))}}
+        "types": pick(types), "ncs": pick(list(NCS_SKILLS))}}
     data = qwen_json(prompt, schema, "단어 사전 방식으로 분류합니다")
     if data is None:
         return None
+    name = re.sub(r"\s+", " ", str(data.get("name") or "")).strip(" \"'「」『』")
     picked = {"activity": str(data.get("activity") or "").strip()[:300],
+              "name": program_name(name)[:40] if 2 <= len(name) <= 60 else "",
               "keywords": clean(data.get("keywords")), "types": clean(data.get("types"), types),
-              "skills": clean(data.get("skills"), CORE_SKILLS), "ncs": clean(data.get("ncs"), NCS_SKILLS)}
+              "ncs": clean(data.get("ncs"), NCS_SKILLS)}
     if len(picked["types"]) > 1 and OTHER_TYPE in picked["types"]:   # '기타' 는 다른 유형이 없을 때만
         picked["types"].remove(OTHER_TYPE)
     return picked if picked["types"] else None
 
 
 GROUP_EXCERPT = 700                                       # 묶기 판단에 Qwen 에 보내는 문서마다의 글자 수
+# 두 문서의 프로그램 이름(제목) 임베딩 유사도가 이 값 이상이면 같은 활동으로 묶는다.
+# 실제 문서로 재 보니 같은 활동은 1.00, 서로 다른 활동은 많아야 0.55 였다 (qwen3-embedding 기준).
+# 문서 전체 글로 재면 같은 활동 0.68 · 다른 활동 0.61 로 차이가 작아서, 전체 글 대신 이름으로 비교한다
+GROUP_SIM = float(os.getenv("GROUP_SIM", "0.8"))
 
 
 def _same_name(a: str, b: str) -> bool:
@@ -972,9 +985,11 @@ def _same_name(a: str, b: str) -> bool:
 def group_documents(docs: list[tuple[str, str]]) -> list[list[int]]:
     """한 번에 올린 문서들(파일 이름, 글자)을 '같은 활동' 끼리 묶는다 → 묶음마다 문서 번호 목록 (올린 순서).
 
-    1) Qwen 이 문서마다 다루는 활동 이름을 쓰고, 이름이 같으면 한 묶음 (공고문 + 감상문 + 수료증 같은 경우).
-    2) 진행 기간(시작 · 끝 날짜)이 둘 다 같은 문서도 같은 활동으로 본다 (Qwen 이 없어도 동작하는 규칙).
-    의미 벡터는 쓰지 않는다: 대학생 활동 문서끼리는 서로 다른 활동도 유사도가 0.9 안팎이라 가르지 못한다.
+    1) 진행 기간(시작 · 끝 날짜)이 둘 다 같은 문서는 같은 활동으로 본다.
+    2) 문서마다 프로그램 이름(제목)을 뽑아 임베딩하고, 이름끼리의 유사도가 GROUP_SIM 이상이면 같은 활동으로 본다
+       (공고문 + 감상문 + 수료증처럼 종류가 달라도 같은 활동 이름이 적혀 있는 경우).
+    3) QWEN_CLASSIFY=on 이면 Qwen 이 문서마다 다루는 활동 이름을 쓰고, 이름이 같아도 한 묶음.
+    문서 전체 글의 벡터는 쓰지 않는다: 공고문끼리는 형식이 비슷해 서로 다른 활동도 유사도가 높게 나온다.
     """
     n = len(docs)
     parent = list(range(n))
@@ -994,6 +1009,15 @@ def group_documents(docs: list[tuple[str, str]]) -> list[list[int]]:
             for j in range(i + 1, n):
                 if periods[i][0] and periods[i] == periods[j]:
                     join(i, j)
+        titles = [find_title(text) for _, text in docs]
+        known = [i for i, t in enumerate(titles) if t != "(제목 없음)"]
+        vectors = embed([titles[i] for i in known], "passage") if len(known) > 1 else None
+        if vectors:
+            for a in range(len(known)):
+                for b in range(a + 1, len(known)):
+                    if dot(vectors[a], vectors[b]) >= GROUP_SIM:
+                        join(known[a], known[b])
+    if n > 1 and QWEN_CLASSIFY:
         shown = "\n\n".join(f"[문서 {i + 1}] 파일 이름: {name}\n{' '.join(text.split())[:GROUP_EXCERPT]}"
                             for i, (name, text) in enumerate(docs))
         prompt = ("아래 문서들은 대학생이 한 번에 올린 파일이야. 문서마다 그 문서가 다루는 활동(프로그램 · 행사 · 대회 · "
@@ -1002,7 +1026,7 @@ def group_documents(docs: list[tuple[str, str]]) -> list[list[int]]:
         schema = {"type": "object", "required": ["docs"], "properties": {"docs": {
             "type": "array", "items": {"type": "object", "required": ["n", "activity"], "properties": {
                 "n": {"type": "integer"}, "activity": {"type": "string"}}}}}}
-        data = qwen_json(prompt, schema, "진행 기간이 같은 문서만 묶습니다") or {}
+        data = qwen_json(prompt, schema, "진행 기간 · 프로그램 이름이 같은 문서만 묶습니다") or {}
         names: dict[int, str] = {}
         for d in data.get("docs") or []:
             if isinstance(d, dict) and isinstance(d.get("n"), int) and 1 <= d["n"] <= n:
@@ -1033,14 +1057,19 @@ def apply_qwen(item: dict, picked: dict | None) -> None:
     # Qwen 이 쓴 활동 요약을 단어 사전 + 의미 유사도로 다시 잰다 (원문보다 군더더기가 없어 더 정확함)
     summary = picked.get("activity") or ""
     vectors = embed([summary], "query") if summary else None
-    tables = {"types": (ACTIVITY_TYPES, TYPE_HINTS), "skills": (CORE_SKILLS, SKILL_HINTS), "ncs": (NCS_SKILLS, NCS_HINTS)}
+    tables = {"types": (ACTIVITY_TYPES, TYPE_HINTS), "ncs": (NCS_SKILLS, NCS_HINTS)}
     scores = {key: blend_scores(score_categories(summary, "", table), vectors[0] if vectors else None, table, hints)
               for key, (table, hints) in tables.items()} if summary else item.get("scores") or {}
     if picked["keywords"]:
         item["keywords"] = picked["keywords"]
     if picked.get("activity"):
         item["activity"] = picked["activity"]
-    for key in ("types", "skills", "ncs"):
+    if picked.get("name") and not item.get("renamed"):   # 사람이 직접 바꾼 이름은 그대로 둔다
+        item["title"] = picked["name"]
+    item.pop("skills", None)   # 핵심 역량은 더 이상 쓰지 않는다 (예전 기록에 남은 것도 지운다)
+    if isinstance(item.get("scores"), dict):
+        item["scores"].pop("skills", None)
+    for key in ("types", "ncs"):
         if picked[key]:
             item[key] = merge_with_qwen(scores.get(key) or {}, picked[key])
     if OTHER_TYPE in item["types"] and len(item["types"]) > 1:
@@ -1049,7 +1078,7 @@ def apply_qwen(item: dict, picked: dict | None) -> None:
 
 
 def classify_ncs(text: str, title: str, vector: list[float] | None) -> tuple[list[str], dict[str, float]]:
-    """직업기초능력 하위능력 상위 3개와 점수. 활동 유형 · 핵심 역량과 같은 방법(단어 사전 50% + 의미 유사도 50%)"""
+    """직업기초능력 하위능력 상위 3개와 점수. 활동 유형과 같은 방법(단어 사전 50% + 의미 유사도 50%)"""
     scores = blend_scores(score_categories(text, title, NCS_SKILLS), vector, NCS_SKILLS, NCS_HINTS)
     return top3(scores, 1 / 3 if vector is None else 0.5), scores
 
@@ -1063,21 +1092,22 @@ def analyze(path: Path) -> dict:
     start, end = find_dates(text)
     body = "\n".join(l for l in text.splitlines() if title not in l) or text
     item = {"file": path.name, "title": title, "start": start, "end": end, "keywords": keywords,
-            "types": [], "skills": [], "scores": {}, "program": find_summary(body, keywords)}
+            "types": [], "scores": {}, "program": find_summary(body, keywords)}
     # 색인: 제목 · 내용을 뜻을 담은 숫자 벡터로 바꾼다 (모델을 쓸 수 없으면 벡터 없이 진행)
     vectors = embed([index_text(item)], "passage")
     vector = vectors[0] if vectors else None
     # 분류: 단어 사전 점수 50% + 분류 설명 문장과의 의미 유사도 50% → 상위 3개
     type_scores = blend_scores(score_categories(text, title, ACTIVITY_TYPES), vector, ACTIVITY_TYPES, TYPE_HINTS)
-    skill_scores = blend_scores(score_categories(text, title, CORE_SKILLS), vector, CORE_SKILLS, SKILL_HINTS)
     floor = 1 / 3 if vector is None else 0.5   # 의미 점수가 섞이면 모든 분류에 점수가 붙으므로 기준을 높인다
     ncs, ncs_scores = classify_ncs(text, title, vector)
-    item.update(types=top3(type_scores, floor) or [OTHER_TYPE], skills=top3(skill_scores, floor), ncs=ncs,
-                scores={"types": type_scores, "skills": skill_scores, "ncs": ncs_scores}, classified_by="사전")
-    # Qwen 이 문서를 직접 읽고 고른 키워드 · 분류를 중심으로 다시 정한다
-    apply_qwen(item, qwen_classify(text, title))
+    item.update(types=top3(type_scores, floor) or [OTHER_TYPE], ncs=ncs,
+                scores={"types": type_scores, "ncs": ncs_scores}, classified_by="사전")
+    key = index_key(item)   # 벡터를 만든 글의 표식 (아래에서 Qwen 이 제목을 바꾸면 다음 검색 때 벡터를 새로 만든다)
+    # QWEN_CLASSIFY=on 이면 Qwen 이 문서를 직접 읽고 고른 프로그램 이름 · 키워드 · 분류를 중심으로 다시 정한다
+    if QWEN_CLASSIFY:
+        apply_qwen(item, qwen_classify(text, title))
     if vector is not None:
-        item["vector"], item["vector_of"] = vector, index_key(item)
+        item["vector"], item["vector_of"] = vector, key
     return item
 
 
@@ -1168,9 +1198,7 @@ def print_item(it: dict, admission: int | None) -> None:
     status = status_of(it)
     print(f"  ● {it['title']}")
     print(f"    기간: {period}  [{grade_label(it.get('start'), admission)[1]}]" + (f"  {status}" if status else ""))
-    print(f"    분야: {', '.join(it.get('keywords', [])) or '(없음)'}")
     print(f"    활동 유형: {', '.join(it.get('types', [])) or '(없음)'}")
-    print(f"    핵심 역량: {', '.join(it.get('skills', [])) or '(단서 부족)'}")
     print(f"    직업기초능력: {', '.join(ncs_text(it.get('ncs', []))) or '(단서 부족)'}")
     print(f"    내용: {it.get('program') or '(없음)'}")
     print(f"    파일: {it['file']}")
@@ -1185,13 +1213,13 @@ def show(keyword: str | None, by: str, admission: int | None) -> None:
     if keyword:
         k = keyword.lower()
         items = [it for it in items
-                 if any(k in w.lower() for w in it.get("keywords", []) + it.get("types", []) + it.get("skills", []) + it.get("ncs", []))
+                 if any(k in w.lower() for w in it.get("keywords", []) + it.get("types", []) + it.get("ncs", []))
                  or k in it["title"].lower() or k in it.get("program", "").lower()]
     if not items:
         print("표시할 기록이 없습니다." + ("" if keyword else "  예: python extract_keywords.py 안내문.pdf"))
         return
     if any("types" not in it for it in items):
-        print("※ 예전 기록은 활동 유형·역량이 비어 있습니다. 파일을 다시 넣으면 채워집니다.\n")
+        print("※ 예전 기록은 활동 유형·직업기초능력이 비어 있습니다. 파일을 다시 넣으면 채워집니다.\n")
 
     groups: dict[str, list[dict]] = {}
     order: dict[str, tuple] = {}
@@ -1201,15 +1229,15 @@ def show(keyword: str | None, by: str, admission: int | None) -> None:
             names = [(key, label)]
         elif by == "type":
             names = [(position(list(ACTIVITY_TYPES) + [OTHER_TYPE], t), t) for t in it.get("types") or [OTHER_TYPE]]
-        elif by == "skill":
-            names = [(position(list(CORE_SKILLS), s), s) for s in it.get("skills") or []] or [(99, "(역량 단서 부족)")]
+        elif by == "ncs":
+            names = [(position(list(NCS_SKILLS), s), s) for s in it.get("ncs") or []] or [(99, "(직업기초능력 단서 부족)")]
         else:
             names = [((it.get("start") is None, it.get("start") or ""), it.get("start") or "날짜 없음")]
         for key, label in names:
             groups.setdefault(label, []).append(it)
             order[label] = key
 
-    title = {"grade": "학년·학기별", "type": "활동 유형별", "skill": "핵심 역량별"}.get(by, "날짜별")
+    title = {"grade": "학년·학기별", "type": "활동 유형별", "ncs": "직업기초능력별"}.get(by, "날짜별")
     if by == "grade" and not admission:
         print("※ 입학 연도가 없어 연도로 묶었습니다.  예: python extract_keywords.py --admission 2023\n")
     print("=" * 60)
@@ -1229,9 +1257,9 @@ def search_terms(text: str, skip: set[str] = frozenset()) -> list[str]:
 
 
 def match_text(it: dict) -> str:
-    """키워드 비교에 쓰는 활동의 글: 제목 · 내용 · 메모 · 분야 · 활동 유형 · 핵심 역량"""
+    """키워드 비교에 쓰는 활동의 글: 제목 · 내용 · 메모 · 분야 · 활동 유형 · 직업기초능력"""
     parts = [it.get("title") or "", it.get("program") or "", it.get("memo") or ""]
-    return "\n".join(parts + (it.get("keywords") or []) + (it.get("types") or []) + (it.get("skills") or []))
+    return "\n".join(parts + (it.get("keywords") or []) + (it.get("types") or []) + (it.get("ncs") or []))
 
 
 def bm25(query: list[str], docs: list[list[str]], k1: float = 1.5, b: float = 0.75) -> list[float]:
@@ -1282,23 +1310,23 @@ def rate(question: str, items: list[dict]) -> list[dict]:
     return rows
 
 
-def question_skills(question: str) -> list[str]:
-    """문항이 묻는 핵심 역량 (많아야 2개). 활동을 분류할 때와 같은 방법(단어 사전 + 의미 유사도)으로 고른다"""
+def question_ncs(question: str) -> list[str]:
+    """문항이 묻는 직업기초능력 하위능력 (많아야 2개). 활동을 분류할 때와 같은 방법(단어 사전 + 의미 유사도)으로 고른다"""
     qv = embed([question], "query")
-    scores = blend_scores(score_categories(question, "", CORE_SKILLS), qv[0] if qv else None,
-                          CORE_SKILLS, SKILL_HINTS)
+    scores = blend_scores(score_categories(question, "", NCS_SKILLS), qv[0] if qv else None,
+                          NCS_SKILLS, NCS_HINTS)
     return top3(scores, 0.7)[:2]
 
 
 def wider_words(question: str, tags: list[str]) -> list[str]:
-    """문항의 낱말과 비슷한 말들: 동의어 사전 + 뽑힌 역량의 단서 단어. 문항에 이미 있는 말은 뺀다"""
+    """문항의 낱말과 비슷한 말들: 동의어 사전 + 뽑힌 직업기초능력의 단서 단어. 문항에 이미 있는 말은 뺀다"""
     low = question.lower()
     words: list[str] = []
     for word, similar in SYNONYMS.items():
         if word in low:
             words += similar
     for tag in tags:
-        words += CORE_SKILLS.get(tag, [])
+        words += NCS_SKILLS.get(tag, [])
     return [w for w in dict.fromkeys(words) if w.lower() not in low]
 
 
@@ -1331,21 +1359,21 @@ def judge(question: str, items: list[dict], top: int = TOP_N) -> dict:
     say("1단계", f"{how} 로 활동 {len(items)}건과 비교 → 연관성 {RELEVANT}% 이상 {count(rows)}건")
     stage, tags = 1, []
 
-    # 2단계: 문항이 묻는 역량을 뽑아, 그 역량이 붙은 활동을 다시 평가
+    # 2단계: 문항이 묻는 직업기초능력을 뽑아, 그 능력이 붙은 활동을 다시 평가
     if count(rows) < ENOUGH:
-        stage, tags = 2, question_skills(question)
+        stage, tags = 2, question_ncs(question)
         if tags:
             tagged = 0
             for it, row in zip(items, rows):
-                hit = [t for t in tags if t in (it.get("skills") or [])]
+                hit = [t for t in tags if t in (it.get("ncs") or [])]
                 if hit:
                     tagged += 1
                     row["bonus"] = TAG_BONUS * len(hit)
-                    row["why"].append(f"역량 일치({', '.join(hit)}) +{row['bonus']}%p")
-            say("2단계", f"{ENOUGH}건 미만 → 문항에서 역량을 뽑음: {', '.join(tags)} "
-                        f"→ 이 역량이 붙은 활동 {tagged}건을 다시 평가 → {RELEVANT}% 이상 {count(rows)}건")
+                    row["why"].append(f"직업기초능력 일치({', '.join(hit)}) +{row['bonus']}%p")
+            say("2단계", f"{ENOUGH}건 미만 → 문항에서 직업기초능력을 뽑음: {', '.join(tags)} "
+                        f"→ 이 능력이 붙은 활동 {tagged}건을 다시 평가 → {RELEVANT}% 이상 {count(rows)}건")
         else:
-            say("2단계", f"{ENOUGH}건 미만 → 문항에서 뽑을 역량을 찾지 못해 건너뜀")
+            say("2단계", f"{ENOUGH}건 미만 → 문항에서 뽑을 직업기초능력을 찾지 못해 건너뜀")
 
     # 3단계: 비슷한 말(동의어)로 문항을 넓혀 다시 비교
     if count(rows) < ENOUGH:
@@ -1395,16 +1423,15 @@ def activity_card(it: dict, n: int) -> str:
         lines.append(f"내용: {it['program'][:350]}")
     if it.get("memo"):
         lines.append(f"메모(학생이 직접 적음): {it['memo'][:350]}")
-    tags = [("활동 유형", it.get("types")), ("핵심 역량", it.get("skills")), ("직업기초능력", it.get("ncs")),
-            ("분야", it.get("keywords"))]
+    tags = [("활동 유형", it.get("types")), ("직업기초능력", it.get("ncs")), ("분야", it.get("keywords"))]
     lines += [f"{name}: {', '.join(v)}" for name, v in tags if v]
     return "\n".join(lines)
 
 
 def rag_judge(question: str, items: list[dict]) -> dict:
     """1) RAG: judge(의미 + 키워드 검색, 부족하면 스스로 넓혀 찾기)로 후보 RAG_POOL 건을 고른다
-    2) LLM: Qwen 이 문항과 후보들의 내용을 읽고 ① 문항이 묻는 핵심 역량 · 직업기초능력 · 활동 유형을 고르고
-       ② 후보마다 적합도(높음 · 보통 · 낮음 · 무관)와 이유, 그 활동이 보여 주는 역량을 답한다
+    2) LLM: Qwen 이 문항과 후보들의 내용을 읽고 ① 문항이 묻는 직업기초능력 · 활동 유형을 고르고
+       ② 후보마다 적합도(높음 · 보통 · 낮음 · 무관)와 이유, 그 활동이 보여 주는 직업기초능력을 답한다
     3) 최종 연관성 = 검색 점수 40% + Qwen 적합도 60% 로 다시 줄 세워 상위 TOP_N 건
     Qwen 을 쓸 수 없으면 검색 결과만 돌려준다 (예전과 같음)."""
     result = judge(question, items, top=RAG_POOL)
@@ -1417,18 +1444,17 @@ def rag_judge(question: str, items: list[dict]) -> dict:
         return result
 
     types = list(ACTIVITY_TYPES) + [OTHER_TYPE]
-    names = list(CORE_SKILLS) + list(NCS_SKILLS)
+    names = list(NCS_SKILLS)
     ids = [str(k) for k in range(1, len(cands) + 1)]
     prompt = (
         "너는 대학생의 자기소개서 · 면접 · 지원서 준비를 돕는 도우미야. 아래 [요청] 에 쓸 활동을 학생의 기록에서 고르려고 해. "
         "[후보 활동] 은 학생의 기록에서 검색(RAG)으로 찾아온 것이야.\n"
         "1) needs: [요청] 이 묻는(보여 줘야 하는) 것을 목록에서 골라.\n"
-        "   - skills: 핵심 역량 1~3개 / ncs: 직업기초능력 하위능력 1~3개 / types: 요청이 특정 활동 종류를 말할 때만 활동 유형 0~2개\n"
+        "   - ncs: 직업기초능력 하위능력 1~3개 / types: 요청이 특정 활동 종류를 말할 때만 활동 유형 0~2개\n"
         "2) activities: 후보마다 하나씩 (id 는 후보 번호)\n"
         "   - fit: 이 활동이 [요청] 에 얼마나 맞는지 (높음 · 보통 · 낮음 · 무관)\n"
         "   - reason: 왜 그런지 한 문장. 후보에 적힌 사실만 근거로 쓰고 지어내지 마\n"
-        "   - shows: 이 활동이 실제로 보여 주는 역량 가운데 needs 에 든 것 (없으면 빈 목록)\n\n"
-        f"[핵심 역량 목록] {', '.join(CORE_SKILLS)}\n"
+        "   - shows: 이 활동이 실제로 보여 주는 직업기초능력 가운데 needs 에 든 것 (없으면 빈 목록)\n\n"
         f"[직업기초능력 하위능력 목록] {', '.join(f'{n}({a})' for a, subs in NCS_AREAS.items() for n in subs)}\n"
         f"[활동 유형 목록] {', '.join(types)}\n\n"
         f"[요청]\n{question}\n\n[후보 활동]\n"
@@ -1437,8 +1463,8 @@ def rag_judge(question: str, items: list[dict]) -> dict:
     pick = lambda allowed, lo, hi: {"type": "array", "items": {"type": "string", "enum": allowed},
                                     "minItems": lo, "maxItems": hi}
     schema = {"type": "object", "required": ["needs", "activities"], "properties": {
-        "needs": {"type": "object", "required": ["skills", "ncs", "types"], "properties": {
-            "skills": pick(list(CORE_SKILLS), 1, 3), "ncs": pick(list(NCS_SKILLS), 1, 3), "types": pick(types, 0, 2)}},
+        "needs": {"type": "object", "required": ["ncs", "types"], "properties": {
+            "ncs": pick(list(NCS_SKILLS), 1, 3), "types": pick(types, 0, 2)}},
         "activities": {"type": "array", "minItems": len(cands), "maxItems": len(cands), "items": {
             "type": "object", "required": ["id", "fit", "reason", "shows"], "properties": {
                 "id": {"type": "string", "enum": ids}, "fit": {"type": "string", "enum": list(FIT_SCORE)},
@@ -1451,7 +1477,7 @@ def rag_judge(question: str, items: list[dict]) -> dict:
             + [s for s in result["steps"] if s["stage"] in ("4단계", "판단")]
         return result
 
-    needs = {"skills": clean(needs.get("skills"), CORE_SKILLS), "ncs": clean(needs.get("ncs"), NCS_SKILLS),
+    needs = {"ncs": clean(needs.get("ncs"), NCS_SKILLS),
              "types": clean(needs.get("types"), types, 2)}
     answers = {}
     for a in data.get("activities") or []:
@@ -1470,13 +1496,13 @@ def rag_judge(question: str, items: list[dict]) -> dict:
     good = sum(1 for c in cands if not c["below"])
     enough = good >= ENOUGH
 
-    need_text = ", ".join(needs["skills"]) + " / 직업기초능력: " + ", ".join(ncs_text(needs["ncs"]))
+    need_text = ", ".join(ncs_text(needs["ncs"])) or "(고르지 못함)"
     if needs["types"]:
         need_text += " / 활동 유형: " + ", ".join(needs["types"])
     fits = Counter(c.get("fit", "판단 못 함") for c in cands)
     steps = retrieval + [
         {"stage": "RAG", "text": f"검색 점수 높은 후보 {len(cands)}건의 내용(AI 요약 · 내용 · 메모 · 분류)을 문맥으로 모아 Qwen 에 전달"},
-        {"stage": "LLM", "text": f"Qwen({QWEN_MODEL})이 요청을 읽고 필요한 분류를 고름 → 핵심 역량: {need_text}"},
+        {"stage": "LLM", "text": f"Qwen({QWEN_MODEL})이 요청을 읽고 필요한 분류를 고름 → 직업기초능력: {need_text}"},
         {"stage": "LLM", "text": "후보마다 적합도 판단 → " + " · ".join(f"{k} {fits[k]}건" for k in [*FIT_SCORE, "판단 못 함"] if fits[k])
                                  + f" → 최종 연관성 = 검색 {round((1 - LLM_WEIGHT) * 100)}% + Qwen {round(LLM_WEIGHT * 100)}%"},
         {"stage": "판단", "text": f"요청에 맞는 활동 {good}건을 찾았습니다" if enough else
@@ -1512,11 +1538,11 @@ def ask(question: str) -> int:
     for rank, r in enumerate(found, 1):
         it = items[r["index"]]
         print(f"{rank:>2}. {r['score']:3d}%  {it['title']}" + ("  (기준 미만)" if r["below"] else ""))
-        print(f"      역량: {', '.join(it.get('skills') or []) or '(단서 부족)'}")
+        print(f"      직업기초능력: {', '.join(ncs_text(it.get('ncs') or [])) or '(단서 부족)'}")
         if r.get("fit"):
             print(f"      Qwen: 적합도 {r['fit']} · {r.get('reason') or ''}")
             if r.get("shows"):
-                print(f"      보여 주는 역량: {', '.join(r['shows'])}")
+                print(f"      보여 주는 능력: {', '.join(r['shows'])}")
         detail = ([f"검색 {r['rag']}%"] if "rag" in r else []) + [f"키워드 {r['keyword']}%"] + r["why"]
         if r["meaning"] is not None:
             detail.insert(0, f"의미 {r['meaning']}%")
@@ -1527,7 +1553,7 @@ def ask(question: str) -> int:
 
 
 def reclassify() -> None:
-    """저장된 기록마다 uploads/ 의 원본을 다시 읽어 키워드 · 활동 유형 · 핵심 역량 · 직업기초능력을 새로 고른다.
+    """저장된 기록마다 uploads/ 의 원본을 다시 읽어 키워드 · 활동 유형 · 직업기초능력을 새로 고른다.
     원본이 없으면 제목 · 내용 · 메모로 고른다. Qwen 이 답하지 못한 기록은 그대로 둔다."""
     uploads = DATA_DIR / "uploads"
     items = load()
@@ -1556,12 +1582,12 @@ def reclassify() -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="문서·이미지에서 프로그램 정보·활동 유형·핵심 역량을 뽑아 자동 기록하고 묶어서 출력")
+    ap = argparse.ArgumentParser(description="문서·이미지에서 프로그램 정보·활동 유형·직업기초능력을 뽑아 자동 기록하고 묶어서 출력")
     ap.add_argument("files", nargs="*", help="PDF, DOCX, PPTX, HWP, HWPX, TXT, 이미지 파일. 없으면 저장된 기록만 출력")
-    ap.add_argument("--by", choices=["date", "grade", "type", "skill"], default="date",
-                    help="묶는 기준: date(날짜) grade(학년·학기) type(활동 유형) skill(핵심 역량)")
+    ap.add_argument("--by", choices=["date", "grade", "type", "ncs"], default="date",
+                    help="묶는 기준: date(날짜) grade(학년·학기) type(활동 유형) ncs(직업기초능력)")
     ap.add_argument("--admission", type=int, metavar="연도", help="입학 연도 (예: 2023). 한 번 넣으면 기억합니다")
-    ap.add_argument("-k", "--keyword", help="이 단어가 들어간 기록만 보기 (유형·역량 이름도 검색)")
+    ap.add_argument("-k", "--keyword", help="이 단어가 들어간 기록만 보기 (활동 유형·직업기초능력 이름도 검색)")
     ap.add_argument("--ask", metavar="문항", help="자기소개서 문항과 연관성 높은 활동 찾기 (의미 + 키워드, 부족하면 스스로 더 찾아봄)")
     ap.add_argument("--show-text", action="store_true", help="추출한 원문 텍스트도 출력")
     ap.add_argument("--remove", nargs="+", metavar="파일이름", help="기록에서 빼기")

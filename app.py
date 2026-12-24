@@ -8,7 +8,7 @@
 - 분석 결과는 activities.json 에 저장 (터미널 버전과 같은 기록을 같이 씀)
 - 기록은 프로그램 진행 날짜순 타임라인(세로선 + 동그라미)으로 '프로그램 이름 - 날짜' 상자를 보여 주고,
   누르면 등록한 파일이 든 상자가 펼쳐지면서 동그라미가 커짐
-- 펼치면 활동 유형 · 핵심 역량 · 직업기초능력 · 분야 · 내용도 나오고, 파일마다 '읽기' 로 새 탭에서 열어 보거나
+- 펼치면 활동 유형 · 직업기초능력 · 내용도 나오고, 파일마다 '읽기' 로 새 탭에서 열어 보거나
   '저장' 으로 올린 원본을 내려받을 수 있음
 - 줄 오른쪽의 '삭제' 로 기록과 올린 파일을 함께 지움
 - 삭제 옆 '☆ 관심' 으로 관심 활동을 표시하고(activities.json 의 fav), 홈 타임라인의 '관심만 보기' 로 관심 활동만 봄
@@ -16,7 +16,7 @@
   맥은 알림 센터 + 열린 화면, 다른 운영체제는 열린 화면 + 브라우저 알림). 보낸 알림은 alerts.json 에 남음
 - 활동 타임라인 카드의 [목록 | 달력] 으로 달력 보기: 활동의 진행 기간 · 신청 시작 · 신청 마감을 달마다 보고,
   일정을 직접 추가 · 수정 · 삭제 (schedules.json). '관심만 보기' 는 목록 · 달력에 함께 적용
-- 상세검색: 기간(언제부터 ~ 언제까지), 활동 유형, 핵심 역량, 직업기초능력을 골라 맞는 기록만 볼 수 있음
+- 상세검색: 기간(언제부터 ~ 언제까지), 활동 유형, 직업기초능력을 골라 맞는 기록만 볼 수 있음
 - 이미지는 글자를 읽지 않고(OCR 안 함) 파일만 저장한다. 이미지만 올리면 제목은 파일 이름이 되고,
   문서와 함께 묶으면 문서에서 뽑은 기록에 딸려 저장됨. 기록을 펼치면 사진이 미리보기로 나옴
 - 화면 맨 아래로 마우스를 가져가면 강원대학교 주소 · 연락처 · 관련 사이트 링크가 담긴 푸터가 올라옴
@@ -24,9 +24,9 @@
 - 파일을 올리면 '올릴 파일' 목록에 모이고, '등록' 을 눌러야 분석·저장한다
 - 등록할 때 메모를 함께 적을 수 있다. 메모는 분석에 쓰지 않고 기록의 memo 에 그대로 남는다
 - 등록한 뒤에도 기록을 펼쳐 '메모 수정'(없으면 '메모 쓰기')으로 메모를 고치거나 지울 수 있다
-- 여러 파일을 한 번에 올리면 고른 방식대로 기록: '같은 활동끼리 묶기'(기본, Qwen 이 문서마다 다루는 활동을 보고
-  같은 활동끼리만 기록 1건으로 묶고 다른 활동은 따로) · '전부 한 묶음' · '파일마다 따로'
-- 기록을 펼쳐 '분류 직접 고르기' 로 활동 유형 · 핵심 역량 · 직업기초능력을 고칠 수 있다. 고친 기록에는
+- 여러 파일을 한 번에 올리면 고른 방식대로 기록: '같은 활동끼리 묶기'(기본, 문서마다 뽑은 프로그램 이름의
+  임베딩 유사도 · 진행 기간으로 같은 활동끼리만 기록 1건으로 묶고 다른 활동은 따로. QWEN_CLASSIFY=on 이면 Qwen 판단도 더함) · '전부 한 묶음' · '파일마다 따로'
+- 기록을 펼쳐 '분류 직접 고르기' 로 활동 유형 · 직업기초능력을 고칠 수 있다. 고친 기록에는
   checked 와 AI 가 처음 고른 분류(ai_classes)가 남고, 다시 등록하거나 --reclassify 해도 바뀌지 않는다
 - 등록할 때 문서에서 신청(모집·접수) 기간도 찾아 apply_start · apply_end 로 남긴다. 화면은 아직 오지 않은
   신청 시작 · 신청 마감 · 프로그램 시작 날짜를 '다가오는 일정' 카드, 종 모양 버튼, 타임라인 딱지,
@@ -62,7 +62,6 @@ MEMO_MAX = 2000  # 기록에 남기는 메모의 최대 글자 수
 # 사전이 없는 예전 버전이면 비워 두고, 화면이 기록에 나온 값만으로 체크박스를 만든다
 FILTER_OPTIONS = {
     "types": list(getattr(ek, "ACTIVITY_TYPES", {})) + ([ek.OTHER_TYPE] if hasattr(ek, "OTHER_TYPE") else []),
-    "skills": list(getattr(ek, "CORE_SKILLS", {})),
     "ncs": list(getattr(ek, "NCS_SKILLS", {})),
     "ncsAreas": getattr(ek, "NCS_AREAS", {}),   # 직업기초능력 영역 → 하위능력 (상세검색 · 막대 카드에서 영역별로 묶을 때 씀)
 }
@@ -135,7 +134,8 @@ def read_file(name: str):
 
 def public(it: dict) -> dict:
     """화면에 보낼 기록. 문항 검색용 임베딩 벡터(숫자 수백 개)처럼 화면이 쓰지 않는 값은 뺀다"""
-    return {k: v for k, v in it.items() if k not in ("vector", "vector_of")}
+    # 핵심 역량(skills)은 더 이상 쓰지 않으므로, 예전 기록에 남아 있어도 화면에는 보내지 않는다
+    return {k: v for k, v in it.items() if k not in ("vector", "vector_of", "skills")}
 
 
 def record_files(it: dict) -> list[str]:
@@ -244,7 +244,7 @@ def set_fav():
 
 @app.post("/api/classify")
 def set_classes():
-    """기록의 분류(활동 유형 · 핵심 역량 · 직업기초능력)를 사람이 직접 고른 것으로 바꾼다.
+    """기록의 분류(활동 유형 · 직업기초능력)를 사람이 직접 고른 것으로 바꾼다.
 
     고친 기록에는 checked=True 를 남긴다. 나중에 '사람이 확인한 분류' 를 예시로 쓸 수 있게 하려는 것.
     """
@@ -252,7 +252,7 @@ def set_classes():
     if not isinstance(data, dict) or not isinstance(data.get("file"), str):
         return jsonify(error="고칠 기록을 알 수 없습니다"), 400
     chosen = {}
-    for key in ("types", "skills", "ncs"):
+    for key in ("types", "ncs"):
         values = data.get(key)
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
             return jsonify(error="분류 목록이 올바르지 않습니다"), 400
@@ -270,8 +270,9 @@ def set_classes():
             return jsonify(error="이미 지워진 기록입니다"), 404
         if not target.get("checked"):
             # 처음 고칠 때 AI 가 골랐던 분류를 남겨 둔다 (AI 가 얼마나 맞혔는지 나중에 비교할 수 있게)
-            target["ai_classes"] = {k: target.get(k) or [] for k in ("types", "skills", "ncs")}
+            target["ai_classes"] = {k: target.get(k) or [] for k in ("types", "ncs")}
         target.update(chosen)
+        target.pop("skills", None)
         target["checked"] = True
         ek.save(records)
     return jsonify(ok=True, item=public(target))
@@ -389,7 +390,7 @@ def ask():
     for r in result["results"]:
         it = records[r["index"]]
         found.append({"file": it["file"], "title": it.get("title") or it["file"], "start": it.get("start"),
-                      "end": it.get("end"), "skills": it.get("skills") or [], "types": it.get("types") or [],
+                      "end": it.get("end"), "types": it.get("types") or [],
                       "ncs": it.get("ncs") or [],
                       "score": r["score"], "below": r["below"], "meaning": r["meaning"],
                       "keyword": r["keyword"], "why": r["why"],
@@ -451,8 +452,8 @@ def analyze_joined(text: str) -> dict:
 def photo_record(title: str) -> dict:
     """이미지만 올렸을 때의 기록. 제목만 있고 날짜·키워드·내용은 비어 있다."""
     item = {"title": title, "start": None, "end": None, "keywords": []}
-    if hasattr(ek, "OTHER_TYPE"):  # 활동 유형·핵심 역량을 쓰는 버전이면 그 칸도 채워 둔다
-        item.update(types=[ek.OTHER_TYPE], skills=[], ncs=[])
+    if hasattr(ek, "OTHER_TYPE"):  # 활동 유형·직업기초능력을 쓰는 버전이면 그 칸도 채워 둔다
+        item.update(types=[ek.OTHER_TYPE], ncs=[])
     item["program"] = ""
     return item
 
@@ -682,13 +683,13 @@ def quick_record(names: list[str], text: str) -> dict:
         except Exception:
             pass
     item["apply_start"], item["apply_end"] = find_apply(text)
-    item.update(types=[], skills=[], ncs=[])
+    item.update(types=[], ncs=[])
     if len(names) > 1:
         return {"file": " + ".join(sorted(names)), "files": names, **item}
     return {"file": names[0], **item}
 
 
-KEEP_FIELDS = ("types", "skills", "ncs", "checked", "ai_classes")   # 사람이 직접 고른 분류
+KEEP_FIELDS = ("types", "ncs", "checked", "ai_classes")   # 사람이 직접 고른 분류
 
 
 def carry_over(item: dict, olds: list[dict | None], memo: str = "") -> None:
@@ -711,7 +712,8 @@ def carry_over(item: dict, olds: list[dict | None], memo: str = "") -> None:
 
 
 def classify_job(job: dict) -> None:
-    """작업 하나: (필요하면 그림 속 글자를 읽고) 같은 활동끼리 묶은 뒤, 묶음마다 Qwen 으로 분석해 임시 기록을 바꿔 끼운다"""
+    """작업 하나: (필요하면 그림 속 글자를 읽고) 같은 활동끼리 묶은 뒤, 묶음마다 분석해 임시 기록을 바꿔 끼운다
+    (기본은 단어 사전 + 임베딩. QWEN_CLASSIFY=on 이면 Qwen 도 쓴다)"""
     ready: list[tuple[str, Path, str]] = []
     problems: dict[str, str] = {}
     for name in job["names"]:
@@ -1130,9 +1132,7 @@ PAGE = """<!doctype html>
     .c4, .c8 { grid-column: span 12; }
   }
   @media (max-width: 991px) { .c6 { grid-column: span 12; } }
-  /* 홈 둘째 줄(활동 유형 · 핵심 역량 · 최근 AI 검색): 조금 좁으면 앞의 둘만 나란히, 더 좁으면 한 줄에 하나 */
-  @media (max-width: 1199px) { .d3 { grid-column: span 6; } .d3.last-ask { grid-column: span 12; } }
-  @media (max-width: 991px) { .d3 { grid-column: span 12; } }
+  /* 홈 둘째 줄(활동 유형 · 최근 AI 검색): 좁으면 한 줄에 하나 (.c6 규칙을 따른다) */
   /* 최근 AI 검색: 마지막으로 물어본 질문과 AI가 고른 활동 */
   .la-q { margin: 0 0 .35rem; font-size: 1.02rem; font-weight: 800; color: var(--ink); word-break: keep-all; }
   .la-when { margin: 0 0 .8rem; font-size: .8rem; color: var(--muted); }
@@ -1630,9 +1630,17 @@ PAGE = """<!doctype html>
     .dot, .row, .fold, .stat-bar i, .viz .arc { transition-duration: .15s; transition-timing-function: ease; }
     .clip { transition-delay: .15s; }
   }
-  .kids ul { list-style: none; margin: 0 0 4px; padding: 0; }
-  .kids li { display: flex; justify-content: space-between; align-items: center; gap: 12px;
-             padding: 5px 8px 5px 0; font-size: .95rem; }
+  /* 등록한 파일 목록: 파일마다 위아래로 선을 그어 서로 다른 파일이 확실히 나뉘어 보이게 하고,
+     목록 아래에도 굵은 선을 그어 그 아래 메모 · 분류와도 구분한다 */
+  .kids > ul { list-style: none; margin: 0 0 12px; padding: 0;
+               border-top: 1px solid var(--line-strong); border-bottom: 2px solid var(--line-strong); }
+  .kids > ul > li { display: flex; justify-content: space-between; align-items: center; gap: 12px;
+                    padding: 9px 8px 9px 10px; font-size: .95rem; border-left: 3px solid var(--primary); }
+  .kids > ul > li + li { border-top: 1px solid var(--line-strong); }
+  .kids > ul > li:nth-child(even) { background: var(--page); }
+  .kids li { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  /* 펼친 기록과 그 아래 기록 사이도 선으로 나눈다 */
+  .rec.open { padding-bottom: 16px; margin-bottom: 18px; border-bottom: 1px dashed var(--line-strong); }
   .kids li span { min-width: 0; overflow-wrap: anywhere; }
   .file-acts { flex: none; display: flex; gap: 6px; }   /* 파일 이름 오른쪽의 '읽기' · '저장' 버튼 */
   .kids i { font-style: normal; font-size: .85rem; }
@@ -1884,9 +1892,9 @@ PAGE = """<!doctype html>
       </div>
     </section>
 
-    <!-- 활동 유형 · 핵심 역량: 처음 보이는 화면에 -->
+    <!-- 활동 유형 · 최근 AI 검색: 처음 보이는 화면에 -->
     <div class="grid">
-      <section class="card c4 d3" aria-labelledby="h-m-types">
+      <section class="card c6" aria-labelledby="h-m-types">
         <div class="card-head"><h2 id="h-m-types">활동 유형</h2></div>
         <div class="card-body">
           <p class="sub">전체 기록 가운데 그 유형이 붙은 기록 수 (한 기록에 여러 유형이 붙을 수 있습니다)</p>
@@ -1894,15 +1902,7 @@ PAGE = """<!doctype html>
           <p class="more" id="m-types-more"></p>
         </div>
       </section>
-      <section class="card c4 d3" aria-labelledby="h-m-skills">
-        <div class="card-head"><h2 id="h-m-skills">핵심 역량</h2></div>
-        <div class="card-body">
-          <p class="sub">전체 기록 가운데 그 역량이 붙은 기록 수</p>
-          <ul class="meters" id="m-skills"></ul>
-          <p class="more" id="m-skills-more"></p>
-        </div>
-      </section>
-      <section class="card c4 d3 last-ask" id="card-last-ask" aria-labelledby="h-last-ask">
+      <section class="card c6 last-ask" id="card-last-ask" aria-labelledby="h-last-ask">
         <div class="card-head"><h2 id="h-last-ask">최근 AI 검색</h2></div>
         <div class="card-body" id="last-ask"></div>
       </section>
@@ -2123,10 +2123,6 @@ PAGE = """<!doctype html>
             <div class="sbody checks" id="f-types" role="group" aria-labelledby="h-types"></div>
           </div>
           <div class="srow">
-            <div class="shead" id="h-skills">핵심 역량</div>
-            <div class="sbody checks" id="f-skills" role="group" aria-labelledby="h-skills"></div>
-          </div>
-          <div class="srow">
             <div class="shead" id="h-ncs">직업기초능력</div>
             <div class="sbody tree" id="f-ncs" role="group" aria-labelledby="h-ncs"></div>
           </div>
@@ -2201,7 +2197,6 @@ PAGE = """<!doctype html>
       <p class="cls-for" id="cls-for"></p>
       <p class="cls-legend"><span class="ai-mark" aria-hidden="true"></span> 점이 찍힌 것은 AI가 처음에 고른 분류입니다. 눌러서 켜고 끌 수 있습니다.</p>
       <fieldset><legend>활동 유형</legend><div class="cls-opts" id="cls-types"></div></fieldset>
-      <fieldset><legend>핵심 역량</legend><div class="cls-opts" id="cls-skills"></div></fieldset>
       <fieldset><legend>직업기초능력</legend><div id="cls-ncs"></div></fieldset>
       <p id="cls-err" role="alert"></p>
       <div class="acts">
@@ -2278,7 +2273,7 @@ PAGE = """<!doctype html>
       <div class="coach" id="coach-pick" role="note" aria-live="polite" hidden>
         <span class="coach-step">사용법 안내 · 2단계</span>
         <b>먼저 활동 자료를 올려 봐요</b>
-        <span>'AI 분류'를 눌러 보세요. 공고문이나 보고서를 올리면 AI가 활동 유형과 역량, 일정을 알아서 정리해요.</span>
+        <span>'AI 분류'를 눌러 보세요. 공고문이나 보고서를 올리면 AI가 활동 유형과 직업기초능력, 일정을 알아서 정리해요.</span>
         <button type="button" class="coach-skip">안내 건너뛰기</button>
       </div>
       <div class="coach" id="coach-find" role="note" aria-live="polite" hidden>
@@ -2549,7 +2544,7 @@ async function demoRegister() {
                  + '(사용법 안내용 예시라 실제로 저장하지는 않아요)';
   log.prepend(li);
   demoRec = { file: '__demo__', demo: true, pending: 'demo', title: '[예시] 2027 여름방학 해외 교육봉사단',
-              start: null, end: null, apply_start: null, apply_end: null, types: [], skills: [], ncs: [], keywords: [] };
+              start: null, end: null, apply_start: null, apply_end: null, types: [], ncs: [], keywords: [] };
   records = [...records.filter(r => !r.demo), demoRec];
   fresh.add('__demo__');
   setTour('wait');
@@ -2560,7 +2555,7 @@ async function demoRegister() {
   delete demoRec.pending;
   Object.assign(demoRec, {
     start: '2027-07-05', end: '2027-07-16', apply_start: '2027-01-04', apply_end: '2027-01-22',
-    types: ['봉사활동', '공모전 및 대외활동'], skills: ['의사소통능력', '협업능력', '책임감 및 성실성'],
+    types: ['봉사활동', '공모전 및 대외활동'],
     ncs: ['의사표현능력', '팀웍능력', '국제감각'], keywords: ['해외봉사', '교육봉사', '글로벌'],
   });
   busy = false;
@@ -2783,11 +2778,11 @@ function playInsert(box, before, newKey, beforeHeight) {
 const PHOTO_EXT = new Set(['jpg', 'jpeg', 'png', 'bmp', 'webp']);
 const isPhoto = name => PHOTO_EXT.has(name.split('.').pop().toLowerCase());
 
-// ── 검색: 위쪽 검색창(낱말) + 상세검색(기간 · 활동 유형 · 핵심 역량). 타임라인에 보일 기록을 고른다 ──
+// ── 검색: 위쪽 검색창(낱말) + 상세검색(기간 · 활동 유형 · 직업기초능력). 타임라인에 보일 기록을 고른다 ──
 const OPTIONS = __OPTIONS__;   // 체크박스로 보여 줄 분류 이름 (extract_keywords.py 의 사전)
-const FACETS = ['types', 'skills', 'ncs'];   // 체크박스 줄: 활동 유형, 핵심 역량, 직업기초능력
+const FACETS = ['types', 'ncs'];   // 체크박스 줄: 활동 유형, 직업기초능력
 let records = [];              // 서버에서 받은 전체 기록 (진행 날짜순)
-const picked = { types: new Set(), skills: new Set(), ncs: new Set() };   // 체크해 둔 분류
+const picked = { types: new Set(), ncs: new Set() };   // 체크해 둔 분류
 
 const valuesOf = (it, key) => (Array.isArray(it[key]) ? it[key] : []);
 
@@ -2817,11 +2812,10 @@ function conditionsNow() {
     from: $('from').value,
     to: $('to').value,
     types: [...picked.types].sort(),
-    skills: [...picked.skills].sort(),
     ncs: [...picked.ncs].sort(),
   };
 }
-const hasAny = c => !!(c.words.length || c.from || c.to || c.types.length || c.skills.length || c.ncs.length);
+const hasAny = c => !!(c.words.length || c.from || c.to || c.types.length || c.ncs.length);
 let applied = conditionsNow();   // '검색' 을 눌러 실제로 적용한 조건. 검색 결과는 이것으로 고른다
 const searching = () => hasAny(applied);
 
@@ -2985,9 +2979,9 @@ function renderFilters() {
 function matches(it) {
   const words = applied.words;
   if (words.length) {
-    // 제목 · 내용 · 메모 · 파일 이름 · 분야 · 활동 유형 · 핵심 역량 · 직업기초능력 어디에든 낱말이 모두 들어 있어야 한다
+    // 제목 · 내용 · 메모 · 파일 이름 · 분야(화면에는 안 보이는 키워드) · 활동 유형 · 직업기초능력 어디에든 낱말이 모두 들어 있어야 한다
     const hay = [it.title, it.program, it.memo, ...filesOf(it),
-                 ...valuesOf(it, 'keywords'), ...valuesOf(it, 'types'), ...valuesOf(it, 'skills'), ...valuesOf(it, 'ncs'),
+                 ...valuesOf(it, 'keywords'), ...valuesOf(it, 'types'), ...valuesOf(it, 'ncs'),
                  ...valuesOf(it, 'ncs').map(areaOf)]
       .filter(Boolean).join(' ').toLowerCase();
     if (!words.every(w => hay.includes(w))) return false;
@@ -3335,7 +3329,7 @@ function chipCheck(parent, key, name, on, ai) {
   if (ai) label.title = 'AI가 고른 분류';
 }
 function fillClasses(chosen, ai) {
-  for (const key of ['types', 'skills']) {
+  for (const key of ['types']) {
     const box = $('cls-' + key);
     box.replaceChildren();
     const names = [...new Set([...(OPTIONS[key] || []), ...(chosen[key] || [])])];
@@ -3355,11 +3349,11 @@ function fillClasses(chosen, ai) {
 }
 function openClasses(it) {
   classing = it;
-  const ai = it.ai_classes || { types: it.types, skills: it.skills, ncs: it.ncs };
+  const ai = it.ai_classes || { types: it.types, ncs: it.ncs };
   $('cls-for').textContent = it.title;
   $('cls-err').textContent = '';
   $('cls-reset').hidden = !it.checked;
-  fillClasses({ types: it.types || [], skills: it.skills || [], ncs: it.ncs || [] }, ai);
+  fillClasses({ types: it.types || [], ncs: it.ncs || [] }, ai);
   $('cls-dlg').showModal();
 }
 $('cls-cancel').addEventListener('click', () => $('cls-dlg').close());
@@ -3507,7 +3501,7 @@ function drawRecords(box, items, emptyText) {
     del.setAttribute('aria-label', `${it.title} 기록 삭제`);
     del.addEventListener('click', () => remove(it));
 
-    // 펼친 내용: 등록한 파일 목록(파일마다 '읽기'), 그 아래에 활동 유형 · 핵심 역량 · 분야 · 내용
+    // 펼친 내용: 등록한 파일 목록(파일마다 '읽기'), 그 아래에 활동 유형 · 직업기초능력 · 내용
     // (fold · clip 은 내용 상자를 부드럽게 펼치고 접기 위한 틀)
     const fold = add(rec, 'div');
     fold.className = 'fold';
@@ -3582,7 +3576,6 @@ function drawRecords(box, items, emptyText) {
     const old = '예전 기록이라 비어 있습니다 (다시 등록하면 채워집니다)';
     const wait = 'AI가 분류하는 중…';
     tagRow(kids, '활동 유형', it.types, it.pending ? wait : it.types ? '없음' : old);
-    tagRow(kids, '핵심 역량', it.skills, it.pending ? wait : it.skills ? '단서 부족' : old);
     tagRow(kids, '직업기초능력', it.ncs && ncsText(it.ncs), it.pending ? wait : it.ncs ? '단서 부족' : old);
     const fix = add(kids, 'div');
     fix.className = 'cls-row';
@@ -3592,7 +3585,6 @@ function drawRecords(box, items, emptyText) {
     edit.setAttribute('aria-label', `${it.title} 분류 직접 고르기`);
     edit.addEventListener('click', () => openClasses(it));
     if (it.checked) add(fix, 'span', '✓ 직접 고른 분류').className = 'checked';
-    tagRow(kids, '분야', it.keywords, '없음');
     if (it.program) add(kids, 'p', it.program).className = 'meta';
 
     // open 클래스만 바꾸면 CSS 가 내용 상자를 부드럽게 펼치고 동그라미를 키운다
@@ -4163,7 +4155,7 @@ function renderTrend() {
   };
 }
 
-// 활동 유형 · 핵심 역량 · 직업기초능력(영역별) 카드: 기록이 많은 분류부터 막대로. 막대 길이는 전체 기록 가운데 차지하는 비율
+// 활동 유형 · 직업기초능력(영역별) 카드: 기록이 많은 분류부터 막대로. 막대 길이는 전체 기록 가운데 차지하는 비율
 function renderMeters() {
   for (const key of FACETS) {
     const ul = $('m-' + key);
@@ -4292,11 +4284,9 @@ function saveImage(items, filtered) {
       parts.push({ text: `${name}  ${values.join(' · ')}`, px: 14, color: INK, lh: 22, gap: parts.length === 2 ? 8 : 0 });
     };
     extra('활동 유형', it.types);
-    extra('핵심 역량', it.skills);
     extra('직업기초능력', it.ncs && ncsText(it.ncs));
     if (isOpen) {
       if (it.apply_start || it.apply_end) extra('신청 기간', [applyText(it)]);
-      extra('분야', it.keywords);
       extra('파일', filesOf(it));
       if (it.memo) extra('메모', [it.memo]);
       if (it.program) parts.push({ text: it.program, px: 13, color: SUB, lh: 20, gap: 8 });
@@ -4401,13 +4391,13 @@ for (const chip of document.querySelectorAll('.example')) {
   chip.addEventListener('click', () => { $('ai-q').value = chip.textContent; runAi(); });
 }
 
-// ── 최근 AI 검색: 마지막으로 물어본 질문과 AI가 고른 활동을 홈(워크플로우) 화면 '핵심 역량' 옆에 요약해 둔다.
+// ── 최근 AI 검색: 마지막으로 물어본 질문과 AI가 고른 활동을 홈(워크플로우) 화면 '활동 유형' 옆에 요약해 둔다.
 //    진짜 검색은 이 컴퓨터에 기억하고(localStorage), 사용법 안내의 예시 결과는 안내가 끝나면 지운다 ──
 let lastAskDemo = null;
 function askSummary(data) {
   return {
     question: data.question, at: Date.now(),
-    skills: (data.needs && data.needs.skills) || [],
+    ncs: (data.needs && data.needs.ncs) || [],
     results: data.results.filter(r => !r.below).slice(0, 3)
       .map(r => ({ title: r.title, score: r.score, fit: r.fit || '', reason: (r.reason || '').trim(), file: r.file })),
   };
@@ -4443,11 +4433,11 @@ function renderLastAsk() {
   const when = add(box, 'p', new Date(a.at).toLocaleString('ko-KR', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }));
   when.className = 'la-when';
   if (a === lastAskDemo) add(when, 'span', '사용법 안내 예시').className = 'la-demo';
-  if (a.skills.length) {
+  if (a.ncs && a.ncs.length) {   // 예전에 저장된 요약에는 ncs 가 없다
     const tags = add(box, 'p');
     tags.className = 'tags';
-    add(tags, 'b', '필요한 역량');
-    for (const n of a.skills) add(tags, 'span', n);
+    add(tags, 'b', '필요한 직업기초능력');
+    for (const n of ncsText(a.ncs)) add(tags, 'span', n);
   }
   if (a.results.length) {
     const ul = add(box, 'ul');
@@ -4466,10 +4456,10 @@ function renderLastAsk() {
 let aiDemo = false;
 function demoAiData(question) {
   const r = (title, score, fit, reason, shows, start, end, skills, ncs, why, activity) =>
-    ({ title, score, fit, reason, shows, start, end, skills, ncs, rag: score - 4, meaning: score - 9, keyword: score - 20, why, file: '', activity });
+    ({ title, score, fit, reason, shows: ncs.slice(0, 2), start, end, ncs, rag: score - 4, meaning: score - 9, keyword: score - 20, why, file: '', activity });
   return {
     question, enough: true, relevant: 50, llm: '예시',
-    needs: { skills: ['협업능력', '문제해결능력'], ncs: ['팀웍능력', '갈등관리능력', '문제처리능력'], types: [] },
+    needs: { ncs: ['팀웍능력', '갈등관리능력', '문제처리능력'], types: [] },
     results: [
       r('캡스톤디자인 · 스마트팜 자동 환기 시스템', 91, '높음',
         ' 팀원 4명과 역할을 나눠 센서 오작동 원인을 함께 찾아 고친 과정이 질문과 딱 맞아요.',
@@ -4561,7 +4551,6 @@ function renderAi(data) {
   needs.hidden = !data.needs;
   if (data.needs) {
     add(needs, 'h3', 'AI가 고른 필요한 분류');
-    tagRow(needs, '핵심 역량', data.needs.skills, '없음');
     tagRow(needs, '직업기초능력', ncsText(data.needs.ncs), '없음');
     if (data.needs.types.length) tagRow(needs, '활동 유형', data.needs.types, '없음');
   }
@@ -4583,7 +4572,7 @@ function renderAi(data) {
     const main = add(li, 'div');
     main.className = 'ai-main';
     add(main, 'span', r.title).className = 'name';
-    if (r.fit) {   // Qwen 의 판단: 적합도 딱지 + 이유 + 이 활동이 보여 주는 (요청에 필요한) 역량
+    if (r.fit) {   // Qwen 의 판단: 적합도 딱지 + 이유 + 이 활동이 보여 주는 (요청에 필요한) 직업기초능력
       const reason = add(main, 'span');
       reason.className = 'ai-reason';
       add(reason, 'span', `적합도 ${r.fit}`).className = `fit fit-${r.fit}`;
@@ -4592,17 +4581,11 @@ function renderAi(data) {
     if (r.shows && r.shows.length) {
       const tags = add(main, 'p');
       tags.className = 'tags';
-      add(tags, 'b', '보여 주는 역량');
+      add(tags, 'b', '보여 주는 능력');
       for (const name of r.shows) add(tags, 'span', name);
     }
     const period = r.end && r.end !== r.start ? ` ~ ${r.end}` : '';
     add(main, 'span', (r.start || '날짜 없음') + period + (r.below ? ` · 기준(${data.relevant}%) 미만` : '')).className = 'when';
-    if (r.skills.length) {
-      const tags = add(main, 'p');
-      tags.className = 'tags';
-      add(tags, 'b', '핵심 역량');
-      for (const name of r.skills) add(tags, 'span', name);
-    }
     if (r.ncs && r.ncs.length) {
       const tags = add(main, 'p');
       tags.className = 'tags';
@@ -4630,7 +4613,7 @@ function renderAi(data) {
   if (typeof renderTour === 'function' && tourReady) renderTour();   // 안내 중이면 첫 '꺼내 쓰기' 를 가리킨다
 }
 
-// ── 꺼내 쓰기: 고른 활동을 자기소개서에 붙여 넣을 재료로 정리한다 (문항 · 활동 · 역량 · 내용 · 이유 · 메모 + 쓰는 순서) ──
+// ── 꺼내 쓰기: 고른 활동을 자기소개서에 붙여 넣을 재료로 정리한다 (문항 · 활동 · 직업기초능력 · 내용 · 이유 · 메모 + 쓰는 순서) ──
 function pullText(question, r, it) {
   const period = r.start ? ` (${r.start}${r.end && r.end !== r.start ? ' ~ ' + r.end : ''})` : '';
   const what = r.activity || (it && it.activity) || '';
@@ -4638,14 +4621,14 @@ function pullText(question, r, it) {
   const lines = [];
   if (question) lines.push(`[자기소개서 문항] ${question}`);
   lines.push(`[활동] ${r.title}${period}`);
-  if (r.shows && r.shows.length) lines.push(`[보여 줄 역량] ${r.shows.join(', ')}`);
+  if (r.shows && r.shows.length) lines.push(`[보여 줄 직업기초능력] ${r.shows.join(', ')}`);
   if (what) lines.push(`[활동 내용] ${what}`);
   if (r.reason) lines.push(`[이 활동을 고른 이유] ${r.reason.trim()}`);
   if (memo) lines.push(`[내 메모] ${memo}`);
   lines.push('', '[이렇게 써 보세요]',
     `1. 상황: ${r.title}${period}에서`,
     '2. 내 역할: 내가 맡은 일',
-    `3. 행동: ${(r.shows && r.shows.length ? r.shows.join(' · ') : '역량')}을(를) 보여 준 구체적인 행동`,
+    `3. 행동: ${(r.shows && r.shows.length ? r.shows.join(' · ') : '능력')}을(를) 보여 준 구체적인 행동`,
     '4. 결과 · 배운 점: 숫자나 변화로 드러난 결과');
   return lines.join('\\n');
 }
@@ -4767,9 +4750,9 @@ function renderTour() {
     upload: ['3단계', '예시 파일로 등록해 봐요',
              "평소에는 공고문, 보고서, 감상문(PDF · 한글 · 워드 · 이미지)을 이 칸에 끌어다 놓고 '등록'을 누르면 AI가 정리해요. "
              + "지금은 아래 버튼으로 예시 파일을 올려 보세요. 사용법 안내 중에는 실제로 저장되지 않아요."],
-    wait: ['3단계', 'AI가 정리하고 있어요…', '잠시만 기다리면 아래에 활동 유형 · 역량 · 일정이 정리된 기록이 나타나요.'],
+    wait: ['3단계', 'AI가 정리하고 있어요…', '잠시만 기다리면 아래에 활동 유형 · 직업기초능력 · 일정이 정리된 기록이 나타나요.'],
     found: ['3단계 끝', '✓ 등록하고 정리까지 끝났어요',
-            "오른쪽 타임라인의 예시 기록에서 AI가 정리한 활동 유형 · 역량 · 일정을 확인해 보세요 (예시 기록은 안내가 끝나면 지워져요). "
+            "오른쪽 타임라인의 예시 기록에서 AI가 정리한 활동 유형 · 직업기초능력 · 일정을 확인해 보세요 (예시 기록은 안내가 끝나면 지워져요). "
             + "이제 홈 화면으로 가서 '포트폴리오 검색'을 눌러 정리한 활동을 찾아봐요."],
   }[tour];
   // AI 기반 검색 화면: 6단계 질문하기 → (찾는 중) → 7단계 결과 읽기
@@ -4778,7 +4761,7 @@ function renderTour() {
     ask: ['6단계', "질문을 적고 '분류하기'를 눌러 보세요",
           '위 칸에 자기소개서 문항이나 찾고 싶은 경험을 적어요. 예시 버튼을 누르면 그 문장으로 바로 찾아요.',
           ['예: "팀원과 협업하여 문제를 해결한 경험을 서술하시오" (비워 두고 눌러도 이 질문으로 해 봐요)',
-           'AI가 질문에 필요한 역량을 먼저 고르고, 내 기록 가운데 맞는 활동을 찾아요',
+           'AI가 질문에 필요한 직업기초능력을 먼저 고르고, 내 기록 가운데 맞는 활동을 찾아요',
            '지금은 사용법 안내라서, 미리 준비한 예시 결과가 바로 나와요']],
     asking: ['6단계', 'AI가 내 기록을 살펴보고 있어요…', '질문을 이해하고 맞는 활동을 고르는 중이에요. 잠시만 기다려 주세요.'],
   }[tour], tour === 'asking');
@@ -4786,26 +4769,26 @@ function renderTour() {
   const onSearch = !$('view-search').hidden && intro.hidden, mode = $('view-search').dataset.mode;
   const side = {
     result: onSearch && mode === 'ai' && ['7단계', 'AI가 찾은 결과 보는 법', '왼쪽 결과를 이렇게 읽어요.',
-      ['노란 칸: 질문에 필요한 역량', '%: 질문과 맞는 정도 (높은 순)', '보여 주는 역량: 자기소개서 근거로 쓰기 좋아요'],
+      ['노란 칸: 질문에 필요한 직업기초능력', '%: 질문과 맞는 정도 (높은 순)', '보여 주는 능력: 자기소개서 근거로 쓰기 좋아요'],
       '다음 →', () => setTour('pull')],
     pull: onSearch && mode === 'ai' && ['7단계', "'✍ 꺼내 쓰기'를 눌러 보세요",
       '고른 활동을 자기소개서에 바로 쓸 수 있게 정리해서 복사해 줘요.'],
     pulled: onSearch && mode === 'ai' && ['7단계', '✓ 바로 꺼내 썼어요',
       '정리한 활동이 자기소개서 재료로 복사됐어요. 자기소개서 칸에 붙여 넣기만 하면 돼요.',
-      ['문항 · 활동 · 보여 줄 역량 · 고른 이유가 한 번에', '상황 → 역할 → 행동 → 결과 순서의 쓰는 틀까지'],
+      ['문항 · 활동 · 보여 줄 직업기초능력 · 고른 이유가 한 번에', '상황 → 역할 → 행동 → 결과 순서의 쓰는 틀까지'],
       '다음 →', () => setTour('kw-go')],
     'kw-go': onSearch && mode === 'ai' && ['8단계', "오른쪽 위 '키워드 기반 검색'을 눌러 보세요",
       'AI에게 묻는 대신, 내가 조건을 골라 찾는 방법이에요.'],
     kw: onSearch && mode === 'kw' && ['9단계', '키워드를 눌러 골라 찾아요',
       '왼쪽에서 조건을 직접 눌러 보세요. 고른 조건에 맞는 포트폴리오만 아래 검색 결과에 나와요.',
-      ['기간별: 그 기간에 한 활동', '활동 유형 · 핵심 역량 · 직업기초능력: 누른 분류가 붙은 활동'],
+      ['기간별: 그 기간에 한 활동', '활동 유형 · 직업기초능력: 누른 분류가 붙은 활동'],
       '다 해 봤어요 →', () => setTour('home-go')],
     'home-go': intro.hidden && ['10단계', '준비가 됐으면 홈 화면으로',
       "홈 화면에서 '워크플로우'를 누르면 전체 일정과 활동을 한눈에 볼 수 있어요.",
       null, '홈 화면으로 가기 →', () => openIntro('intro-pick')],
     flow: intro.hidden && !$('view-home').hidden && ['마지막', '워크플로우: 한눈에 모아 봐요',
       '지금까지 올리고 물어본 내용을 이 화면에 모아 요약해 줘요.',
-      ['숫자 카드: 전체 기록과 진행 상황', '활동 유형 · 핵심 역량: 내 활동이 어디에 많은지',
+      ['숫자 카드: 전체 기록과 진행 상황', '활동 유형: 내 활동이 어디에 많은지',
        '최근 AI 검색: 방금 물어본 질문과 AI가 고른 활동'],
       '안내 마치기'],
   }[tour];
@@ -4823,7 +4806,7 @@ function renderTour() {
   $('drop').classList.toggle('coached', tour === 'upload' && !staged);
   coach('coach-reg', $('register'), staged);
   if (staged) $('coach-reg-text').textContent =
-    `올린 파일 ${pending.length}개가 위에 모였어요. '등록 (${pending.length}개)'를 누르면 AI가 활동 유형 · 역량 · 일정을 정리해요. `
+    `올린 파일 ${pending.length}개가 위에 모였어요. '등록 (${pending.length}개)'를 누르면 AI가 활동 유형 · 직업기초능력 · 일정을 정리해요. `
     + '(사용법 안내 중이라 실제로 저장되지는 않아요)';
   box.hidden = !steps || staged;
   box.classList.toggle('wait', tour === 'wait');
