@@ -862,19 +862,73 @@ def ensure_vectors(items: list[dict]) -> bool:
     return True
 
 
+# 분류 설명 문장의 벡터는 미리 계산해 파일로 넣어 둔다 (44개를 새로 만들면 느린 컴퓨터에서 30초쯤 걸린다).
+# 설명을 고치거나 EMBED_MODEL 을 바꾸면 파일에 없는 것만 새로 계산해 기록 폴더에 저장한다.
+# 함께 배포하는 파일을 새로 만들려면: python extract_keywords.py --build-hints
+HINT_FILE = Path(__file__).parent / "static" / "hint_vectors.json"
+HINT_CACHE = DATA_DIR / "hint_vectors.json"
+_hints_loaded = False
+
+
+def hint_key(text: str) -> str:
+    """벡터를 만든 모델과 글의 표식. 둘 중 하나라도 바뀌면 달라져서 낡은 벡터를 쓰지 않는다"""
+    return hashlib.sha1(f"{EMBED_MODEL}\n{EMBED_INSTRUCT}{text}".encode("utf-8")).hexdigest()[:16]
+
+
+def load_hints() -> None:
+    """저장해 둔 분류 설명 벡터를 한 번만 읽는다. 파일이 없거나 깨졌으면 넘어간다 (필요할 때 새로 계산)"""
+    global _hints_loaded
+    if _hints_loaded:
+        return
+    for path in (HINT_FILE, HINT_CACHE):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            _hint_vectors.update({k: v for k, v in data.items() if isinstance(v, list) and v})
+        except (OSError, ValueError, AttributeError):
+            pass
+    _hints_loaded = True
+
+
+def save_hints(path: Path) -> None:
+    """지금 가진 분류 설명 벡터를 파일로 남긴다. 못 써도 분류에는 지장이 없으므로 넘어간다"""
+    tmp = path.with_suffix(".tmp")
+    try:
+        tmp.write_text(json.dumps(_hint_vectors, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def build_hints() -> int:
+    """함께 배포할 분류 설명 벡터 파일(static/hint_vectors.json)을 처음부터 새로 만든다"""
+    texts = [f"{name}: {hints.get(name, name)}" for table, hints in
+             ((ACTIVITY_TYPES, TYPE_HINTS), (NCS_SKILLS, NCS_HINTS)) for name in table]
+    vectors = embed(texts, "query")
+    if vectors is None:
+        return 1
+    _hint_vectors.clear()
+    _hint_vectors.update((hint_key(t), v) for t, v in zip(texts, vectors))
+    save_hints(HINT_FILE)
+    print(f"분류 설명 {len(texts)}개의 벡터를 {HINT_FILE} 에 저장했습니다")
+    return 0
+
+
 def hint_similarities(vector: list[float] | None, table: dict[str, list[str]],
                       hints: dict[str, str]) -> dict[str, float] | None:
     """벡터 하나(활동이나 문항)와 각 분류 설명 문장의 의미 유사도. 모델을 쓸 수 없으면 None"""
     if vector is None:
         return None
     texts = {name: f"{name}: {hints.get(name, name)}" for name in table}
-    missing = [t for t in texts.values() if t not in _hint_vectors]
+    load_hints()
+    keys = {name: hint_key(t) for name, t in texts.items()}
+    missing = [t for name, t in texts.items() if keys[name] not in _hint_vectors]
     if missing:
         vectors = embed(missing, "query")
         if vectors is None:
             return None
-        _hint_vectors.update(zip(missing, vectors))
-    return {name: dot(vector, _hint_vectors[t]) for name, t in texts.items()}
+        _hint_vectors.update((hint_key(t), v) for t, v in zip(missing, vectors))
+        save_hints(HINT_CACHE)
+    return {name: dot(vector, _hint_vectors[k]) for name, k in keys.items()}
 
 
 def blend_scores(clue_scores: dict[str, int], vector: list[float] | None,
@@ -1656,7 +1710,11 @@ def main() -> int:
     ap.add_argument("--clear", action="store_true", help="기록 전부 지우기")
     ap.add_argument("--reclassify", action="store_true",
                     help="저장된 기록을 uploads 폴더의 원본으로 다시 읽어 Qwen 으로 키워드 · 분류를 새로 고르기")
+    ap.add_argument("--build-hints", action="store_true",
+                    help="함께 배포할 분류 설명 벡터(static/hint_vectors.json)를 새로 만들기 (분류 설명을 고쳤을 때)")
     args = ap.parse_args()
+    if args.build_hints:
+        return build_hints()
 
     if args.admission:
         save_admission(args.admission)
