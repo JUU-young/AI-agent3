@@ -707,6 +707,49 @@ def find_summary(text: str, keywords: list[str], n: int = 3) -> str:
     return " ".join(sents[i] for _, i in sorted(top, key=lambda x: x[1]))[:400]
 
 
+# 활동의 목적 찾기: '□ (목적) …' · '목적 : …' 은 그 줄에서, '1 운영 목적' 처럼 제목만 있으면 바로 아래 줄에서 읽는다
+PURPOSE_LABEL = re.compile(r"^[^가-힣A-Za-z]*(?:[가-힣]\s*\.\s*)?(?:[가-힣]{2,6}\s*){0,2}(?:목\s*적|취\s*지)\s*(?:[)\]】〉>:：]+\s*(.*)|)$")
+PURPOSE_SENT = re.compile(r"(.{8,}?)(?:하고자|하기\s*위해서?|하기\s*위하여|을\s*위해서?|를\s*위해서?|을\s*위하여|를\s*위하여)\s.*"
+                          r"(?:공고|모집|개최|안내|선발|운영|실시|추진)\s*(?:합니다|하오니|한다|함)")
+BULLET = re.compile(r"^\s*(?:[^\w\s\"'“‘「『(\[]+|[ㅇㅁoO]\s)\s*")       # 줄 앞의 글머리 기호 (□ ❍ - ※ ㅇ)
+HEADING = re.compile(r"^\s*(?:\d{1,2}|[Ⅰ-Ⅻ]|[가-하])\s*(?:[.)]|\s|$)")    # '2 운영 개요' · 'Ⅱ' · '나.' 같은 다음 제목
+PURPOSE_MAX = 160
+
+
+def find_purpose(text: str) -> str:
+    """문서에서 활동의 목적을 한두 문장으로 찾는다 (AI 없이 규칙만). 적혀 있지 않으면 빈 글자"""
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    tidy = lambda s: BULLET.sub("", s).strip(" ·,:")
+    cut = lambda s: s if len(s) <= PURPOSE_MAX else s[:PURPOSE_MAX].rstrip() + "…"
+    for i, line in enumerate(lines):
+        m = PURPOSE_LABEL.match(line)
+        if not m:
+            continue
+        found = [tidy(m.group(1))] if m.group(1) and len(tidy(m.group(1))) >= 4 else []
+        inline = bool(found)
+        for nxt in lines[i + 1:i + 4]:
+            bullet = bool(BULLET.match(nxt))
+            if HEADING.match(nxt) or LABEL_LINE.match(nxt) or (inline and bullet) or len(found) >= 3:
+                break
+            if found and not bullet:
+                # 글머리 없는 줄은 앞줄이 길어서 넘어온 경우만 이어 붙인다
+                if len(found[-1]) < 25 or found[-1].endswith((".", "다", "함")):
+                    break
+                found[-1] += " " + nxt
+            elif len(tidy(nxt)) >= 8:
+                found.append(tidy(nxt))
+        if found:
+            return cut(" · ".join(found))
+    for line in lines:   # 이름표가 없으면 '…하고자 다음과 같이 공고합니다' 문장의 앞부분
+        m = PURPOSE_SENT.search(line)
+        if m:
+            body = re.sub(r"^.*(?:에|의거하여)\s*(?:따라|의거)\s*", "", m.group(1))
+            if len(tidy(body)) >= 8:
+                return cut(tidy(body))
+    return ""
+
+
 def count_clue(text: str, clue: str) -> int:
     """단서 단어가 나온 횟수. 영문 단서(ai, sql 등)는 다른 영단어 안에 섞인 것은 세지 않음."""
     clue = clue.lower()
@@ -1039,6 +1082,25 @@ def group_documents(docs: list[tuple[str, str]]) -> list[list[int]]:
     for i in range(n):
         groups.setdefault(find(i), []).append(i)
     return sorted(groups.values(), key=lambda g: g[0])
+
+
+SUMMARY_HEAD, SUMMARY_MID = 1200, 600   # 요약할 때 Qwen 에 보내는 글자 수: 앞부분 + 가운데 (짧을수록 빠르다)
+
+
+def qwen_summary(text: str, title: str) -> str | None:
+    """활동을 한 문장으로 요약한다 (웹의 'AI 요약' 버튼). 분류는 하지 않아 qwen_classify 보다 빠르다. 못 쓰면 None"""
+    text = re.sub(r"[ \t]+", " ", re.sub(r"\s*\n\s*", "\n", text)).strip()
+    if len(text) > SUMMARY_HEAD + SUMMARY_MID:
+        mid = max(SUMMARY_HEAD, len(text) // 2)
+        text = text[:SUMMARY_HEAD] + "\n…\n" + text[mid:mid + SUMMARY_MID]
+    prompt = (
+        "아래는 대학생의 활동과 관련된 문서(공고문 · 감상문 · 보고서 · 발표 자료 등)야. 글자가 깨져 있을 수도 있어.\n"
+        "학생이 무엇을 하는(또는 한) 활동인지, 무엇을 어떻게 하는지 한국어 한 문장(80자 이내)으로 요약해 줘. "
+        "문서에 적힌 사실만 쓰고, 날짜 · 연락처 · 신청 방법은 빼.\n\n"
+        f"제목(추정): {title}\n문서:\n{text}")
+    data = qwen_json(prompt, {"type": "object", "required": ["summary"], "properties": {"summary": {"type": "string"}}},
+                     "요약하지 못했습니다")
+    return re.sub(r"\s+", " ", str((data or {}).get("summary") or "")).strip()[:300] or None
 
 
 def merge_with_qwen(scores: dict[str, float], chosen: list[str]) -> list[str]:

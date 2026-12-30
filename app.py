@@ -26,6 +26,9 @@
 - 등록한 뒤에도 기록을 펼쳐 '메모 수정'(없으면 '메모 쓰기')으로 메모를 고치거나 지울 수 있다
 - 여러 파일을 한 번에 올리면 고른 방식대로 기록: '같은 활동끼리 묶기'(기본, 문서마다 뽑은 프로그램 이름의
   임베딩 유사도 · 진행 기간으로 같은 활동끼리만 기록 1건으로 묶고 다른 활동은 따로. QWEN_CLASSIFY=on 이면 Qwen 판단도 더함) · '전부 한 묶음' · '파일마다 따로'
+- 등록한 뒤에도 기록을 펼쳐 '＋ 파일 추가'(또는 펼친 상자에 끌어다 놓기)로 그 기록에 파일을 더 넣을 수 있다.
+  문서를 더 넣으면 전체 파일로 다시 분류하고, 제목 · 이미 찾은 날짜 · 메모 · 관심은 그대로 둔다
+- 기록을 펼치면 문서에 적힌 '목적' 을 보여 주고(규칙으로 찾음), 'AI 요약' 을 누른 기록만 Qwen 으로 요약한다
 - 기록을 펼쳐 '분류 직접 고르기' 로 활동 유형 · 직업기초능력을 고칠 수 있다. 고친 기록에는
   checked 와 AI 가 처음 고른 분류(ai_classes)가 남고, 다시 등록하거나 --reclassify 해도 바뀌지 않는다
 - 등록할 때 문서에서 신청(모집·접수) 기간도 찾아 apply_start · apply_end 로 남긴다. 화면은 아직 오지 않은
@@ -71,8 +74,6 @@ app.config["MAX_CONTENT_LENGTH"] = MAX_MB * 1024 * 1024
 analyze_lock = threading.Lock()  # OCR·형태소 분석은 한 번에 하나씩
 db_lock = threading.Lock()       # activities.json 읽기·쓰기가 겹치지 않게
 
-import share   # 같은 네트워크에 공개 (켰을 때만 다른 컴퓨터가 들어올 수 있다)
-share.register(app)
 
 
 def safe_name(raw: str) -> str:
@@ -596,6 +597,70 @@ def backfill_apply() -> None:
             ek.save(records)
 
 
+def backfill_purpose() -> None:
+    """목적을 찾기 전에 등록한 기록을 한 번 채운다 (서버를 켤 때 실행). 못 찾아도 빈 값을 넣어 다시 읽지 않게 한다"""
+    with db_lock:
+        records = ek.load()
+        todo = [it for it in records if "purpose" not in it]
+        for it in todo:
+            it["purpose"] = ek.find_purpose("\n".join(record_texts(it)))
+        if todo:
+            ek.save(records)
+
+
+def record_texts(it: dict, ocr: bool = False) -> list[str]:
+    """기록에 딸린 문서들의 글자 (이미지 · 읽지 못한 파일은 뺀다). ocr 이면 스캔 PDF 의 그림 속 글자도 읽는다"""
+    texts = []
+    for name in record_files(it):
+        path = UPLOADS / name
+        if safe_name(name) != name or not path.is_file() or path.suffix.lower() in ek.IMAGE_EXT:
+            continue
+        try:
+            text = text_layer(path)
+            texts.append(text if text.strip() or not ocr else ek.extract_text(path))
+        except Exception:
+            pass
+    return [t for t in texts if t.strip()]
+
+
+summarizing: set[str] = set()   # 지금 요약하고 있는 기록들 (같은 기록을 두 번 돌리지 않게)
+
+
+@app.post("/api/summarize")
+def summarize():
+    """'AI 요약' 버튼: 이 기록 하나만 Qwen 으로 요약해 activity 에 남긴다. 등록할 때는 돌리지 않는다"""
+    data = request.get_json(silent=True)
+    key = data.get("file") if isinstance(data, dict) else None
+    if not isinstance(key, str) or not key:
+        return jsonify(error="요약할 기록을 알 수 없습니다"), 400
+    with db_lock:
+        target = next((it for it in ek.load() if it["file"] == key), None)
+        if target is None:
+            return jsonify(error="이미 지워진 기록입니다"), 404
+        if target.get("pending"):
+            return jsonify(error="AI가 분류하는 중입니다. 끝난 뒤에 눌러 주세요"), 409
+        if key in summarizing:
+            return jsonify(error="이미 요약하고 있습니다. 잠시만 기다려 주세요"), 409
+        summarizing.add(key)
+    try:
+        text = "\n".join(record_texts(target, ocr=True)) or target.get("program") or ""
+        if not text.strip():
+            return jsonify(error="요약할 글이 없습니다 (사진만 있는 기록은 요약할 수 없습니다)"), 422
+        summary = ek.qwen_summary(text, target.get("title") or "")
+        if not summary:
+            return jsonify(error="AI를 쓸 수 없습니다. Ollama 가 켜져 있는지 확인해 주세요"), 503
+        with db_lock:   # 요약하는 사이에 바뀐 내용(메모 등)을 덮지 않게 다시 읽어 이 칸만 고친다
+            records = ek.load()
+            target = next((it for it in records if it["file"] == key), None)
+            if target is None or target.get("pending"):
+                return jsonify(error="요약하는 사이에 기록이 바뀌었습니다. 다시 눌러 주세요"), 409
+            target["activity"] = summary
+            ek.save(records)
+    finally:
+        summarizing.discard(key)
+    return jsonify(ok=True, activity=summary)
+
+
 def plan_groups(ready: list[tuple[str, Path, str]], mode: str) -> list[list[tuple[str, Path, str]]]:
     """올라온 파일들을 기록 단위로 나눈다. mode: one(전부 한 기록) · auto(같은 활동끼리만 묶음)
 
@@ -627,6 +692,7 @@ def build_record(group: list[tuple[str, Path, str]]) -> dict:
         item = analyze_joined(text)
     # 신청(모집·접수) 기간. 화면이 '신청 마감 D-3' 처럼 다가오는 날짜를 알려 주는 데 쓴다
     item["apply_start"], item["apply_end"] = find_apply(text)
+    item["purpose"] = ek.find_purpose(text)   # 화면에 보여 줄 활동 목적 (program 은 검색 · 분류에만 쓴다)
     if len(names) == 1:
         return {"file": names[0], **item}
     # 묶음: file 은 기록을 구분하는 이름(터미널 버전도 이걸로 봄), files 는 실제 파일 목록(올린 순서)
@@ -711,6 +777,14 @@ def carry_over(item: dict, olds: list[dict | None], memo: str = "") -> None:
         item.update({k: checked[k] for k in KEEP_FIELDS if k in checked})
 
 
+def keep_basics(item: dict, old: dict) -> None:
+    """등록해 둔 기록에 파일을 더 넣었을 때: 제목과 이미 찾은 날짜는 그대로 두고, 비어 있던 날짜만 새로 채운다"""
+    item["title"] = old.get("title") or item["title"]
+    for pair in (("start", "end"), ("apply_start", "apply_end")):
+        if any(old.get(k) for k in pair):
+            item.update({k: old.get(k) for k in pair})
+
+
 def classify_job(job: dict) -> None:
     """작업 하나: (필요하면 그림 속 글자를 읽고) 같은 활동끼리 묶은 뒤, 묶음마다 분석해 임시 기록을 바꿔 끼운다
     (기본은 단어 사전 + 임베딩. QWEN_CLASSIFY=on 이면 Qwen 도 쓴다)"""
@@ -754,6 +828,8 @@ def classify_job(job: dict) -> None:
                     by_key[old["file"]] = old
                 continue
             carry_over(item, [*olds, by_key.get(item["file"])])
+            if job["mode"] == "add" and olds[0]:
+                keep_basics(item, olds[0])
             by_key[item["file"]] = item
         ek.save(list(by_key.values()))
 
@@ -841,6 +917,89 @@ def upload():
     return jsonify(item=saved[0], items=saved, skipped=skipped, failed=[], pending=True)
 
 
+def free_name(name: str, taken: set[str]) -> str:
+    """다른 기록이 쓰는 파일 이름이면 '이름 (2).pdf' 처럼 바꾼다 (그 기록의 원본을 덮어쓰지 않게). taken 은 casefold 한 이름들"""
+    path, n, out = Path(name), 2, name
+    while out.casefold() in taken:
+        out = f"{path.stem} ({n}){path.suffix}"
+        n += 1
+    return out
+
+
+@app.post("/api/add-files")
+def add_files():
+    """이미 등록한 기록(form 의 to)에 파일을 더 넣는다. 이 기록에 있는 이름의 파일을 또 올리면 새 파일로 바꾼다.
+
+    문서를 넣으면 기록의 모든 파일을 이어 붙여 뒤에서 다시 분류한다. 이미지만 넣으면 분석할 글이 없으니 파일만 붙인다.
+    """
+    key = request.form.get("to")
+    uploaded = [f for f in request.files.getlist("file") if f.filename]
+    if not key:
+        return jsonify(error="파일을 추가할 기록을 알 수 없습니다"), 400
+    if not uploaded:
+        return jsonify(error="파일이 없습니다"), 400
+    UPLOADS.mkdir(exist_ok=True)
+    ready: list[tuple[str, Path, str]] = []
+    skipped: list[dict] = []
+    for f in uploaded:
+        name = safe_name(f.filename)
+        if any(name == n for n, _, _ in ready):
+            tmp, text = None, "같은 이름의 파일이 한 번에 두 개 올라왔습니다"
+        else:
+            tmp, text = read_upload(f, name)
+        if tmp is None:
+            skipped.append({"file": name or f.filename, "error": text})
+        else:
+            ready.append((name, tmp, text))
+    if not ready:
+        return jsonify(error=skipped[0]["error"] if len(skipped) == 1 else "읽을 수 있는 파일이 없습니다",
+                       skipped=skipped), 422
+
+    is_image = lambda n: Path(n).suffix.lower() in ek.IMAGE_EXT
+    job = None
+    try:
+        with db_lock:
+            records = ek.load()
+            target = next((it for it in records if it["file"] == key), None)
+            if target is None:
+                return jsonify(error="이미 지워진 기록입니다"), 404
+            if target.get("pending"):
+                return jsonify(error="AI가 분류하는 중입니다. 끝난 뒤에 추가해 주세요"), 409
+            old_files = record_files(target)
+            others = {f.casefold() for it in records if it is not target for f in record_files(it)}
+            names, texts = list(old_files), {}
+            for name, tmp, text in ready:
+                if name not in old_files:
+                    name = free_name(name, others | {n.casefold() for n in names})
+                    names.append(name)
+                os.replace(tmp, UPLOADS / name)
+                texts[name] = text
+            target["file"] = " + ".join(sorted(names)) if len(names) > 1 else names[0]
+            if len(names) > 1:
+                target["files"] = names
+            if not all(is_image(n) for n in texts):
+                for n in old_files:   # 원본이 없는 기록(터미널로 등록)은 남아 있는 내용이라도 분류에 쓴다
+                    if n not in texts and not (UPLOADS / n).is_file():
+                        texts[n] = target.get("program") or ""
+                # 사진만 있던 기록은 제목이 파일 이름뿐이므로, 제목 · 날짜도 문서에서 새로 찾는다 (one)
+                mode = "one" if all(is_image(n) for n in old_files) else "add"
+                job = {"id": uuid.uuid4().hex[:12], "names": names, "texts": texts, "mode": mode}
+                target["pending"], target["pending_mode"] = job["id"], mode
+                target.pop("ai_error", None)
+            ek.save(records)
+    except Exception as e:
+        return jsonify(error=str(e) or type(e).__name__, skipped=skipped), 500
+    finally:
+        for _, tmp, _ in ready:
+            discard(tmp)   # 옮기지 못하고 남은 임시 파일만 지워진다
+    if target["file"] != key:
+        move_alerts(key, target["file"])
+    if job:
+        jobs.put(job)
+        start_worker()
+    return jsonify(item=public(target), skipped=skipped, pending=bool(job))
+
+
 # ───────── 관심 프로그램 알림 (일주일 전 · 하루 전 · 12시간 전) ─────────
 ALERTS = ek.DATA_DIR / "alerts.json"   # 보낸 알림 기록 (같은 알림을 두 번 보내지 않게)
 ALERT_BEFORE = [("일주일 전", timedelta(days=7)), ("하루 전", timedelta(days=1)), ("12시간 전", timedelta(hours=12))]
@@ -868,6 +1027,20 @@ def save_alerts(data: dict) -> None:
     tmp = ALERTS.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, ALERTS)
+
+
+def move_alerts(old: str, new: str) -> None:
+    """파일을 더 넣어 기록의 구분 이름이 바뀌면 보낸 알림 기록도 옮긴다 (같은 알림이 다시 오지 않게)"""
+    with alert_lock:
+        data = load_alerts()
+        sent = [new + k[len(old):] if k.startswith(old + "|") else k for k in data["sent"]]
+        moved = [a for a in data["log"] if a.get("file") == old]
+        if sent == data["sent"] and not moved:
+            return
+        data["sent"] = sent
+        for a in moved:
+            a["file"] = new
+        save_alerts(data)
 
 
 def left_text(delta: timedelta) -> str:
@@ -957,7 +1130,7 @@ def alerts():
     """최근에 보낸 관심 알림들 (화면이 아직 못 본 것을 띄운다)"""
     with alert_lock:
         log = load_alerts()["log"]
-    return jsonify(alerts=log[-30:], native=sys.platform == "darwin" and share.is_local())   # 다른 컴퓨터는 자기 브라우저 알림
+    return jsonify(alerts=log[-30:], native=sys.platform == "darwin")
 
 
 @app.errorhandler(413)
@@ -979,7 +1152,7 @@ PAGE = """<!doctype html>
     color-scheme: light;
     --primary: #4e73df; --primary-dark: #2e59d9;
     --ink: #3f414c; --text: #50525f; --muted: #686a78;   /* 글씨: 제목 · 본문 · 보조 (예전보다 한 단계 진하게) */
-    --line: #e3e6f0; --line-strong: #d1d3e2; --soft: #eaecf4; --page: #f8f9fc; --tint: #4e73df12;
+    --line: #e3e6f0; --line-strong: #d1d3e2; --edge: #9aa0b8; --frame: #4a5170; --title-bg: #b0e0e6; --title-edge: #004a85; --navy: #1f2f6b; --soft: #eaecf4; --page: #f8f9fc; --tint: #4e73df12;
     --ok: #13855c; --bad: #c8372a;
     --shadow: 0 .15rem 1.75rem 0 rgba(58, 59, 69, .15);
     /* 그래프 색: 값이 한 가지면 파랑 하나, 도넛은 색을 잘 구별하지 못해도 헷갈리지 않는 세 가지 + 회색 */
@@ -989,15 +1162,6 @@ PAGE = """<!doctype html>
   [hidden] { display: none !important; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }   /* 화면 읽기 프로그램에만 */
   html { scroll-behavior: smooth; font-size: 110%; }
-  /* 큰 글씨 시연 모드: 전체를 키우고, 작게 적힌 설명 · 날짜 · 버튼 글씨는 더 키운다 */
-  html.present { font-size: 128%; }
-  html.present :is(.plain, .sub, .more, .stat-label, .stat-note, .card-head h2 span, .toggle .when, .due, .busy,
-    #drop span, .kids i, .kids p, .la-when, .la-list .r, .la-demo, .meter-sub, .soon-what, .soon-title, .dday,
-    .viz-table, .tip, .seg button, .cal-legend, .examples, #ai-state, .ai-head, .fit, .ai-reason,
-    .ai-main .when, .ai-main .why, .ai-main p, .shead, .sbody, .top-right, .q input, .memo, #pending, #log,
-    .meter-top) { font-size: .95rem; }
-  html.present :is(.toggle .name, .la-q, .card-head h2) { font-size: 1.15rem; }
-  html.present .viz text { font-size: 16px; }   /* 글씨를 전체적으로 조금 크게 (rem 으로 적은 크기가 모두 함께 커진다) */
   body { margin: 0; display: flex; min-height: 100vh; background: #fff; color: var(--text);
          font-family: "Site", "Apple SD Gothic Neo", "Malgun Gothic", -apple-system, "Segoe UI", sans-serif;
          font-size: 1rem; line-height: 1.5; font-weight: 800; }
@@ -1355,8 +1519,14 @@ PAGE = """<!doctype html>
          transition: transform .4s cubic-bezier(.3, 1.5, .5, 1), box-shadow .3s ease; }  /* 살짝 튀듯이 커진다 */
   .rec.open .dot { transform: scale(1.5); box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--primary); }
   .row { position: relative; z-index: 1; display: flex; align-items: center; gap: 6px; margin-right: 44px;
-         background: #fff; border: 1px solid var(--line); border-radius: .35rem; transition: border-color .3s ease; }
-  .row:hover, .row:focus-within, .rec.open .row { border-color: var(--primary); }
+         background: var(--title-bg); border: 2px solid var(--title-edge); border-radius: .35rem; transition: border-color .3s ease; }
+  .row:hover, .row:focus-within, .rec.open .row { border-color: #002f57; }
+  /* 제목 칸: Powder blue 바탕에 짙은 남색 글씨. 안의 딱지 · 버튼은 흰 바탕으로 두어 파란 바탕 위에서도 읽히게 한다 */
+  .row .toggle :is(.name, .ico) { color: #0b2545; }
+  .row .toggle .when { color: #1d3f66; }
+  .row .toggle:focus-visible { outline: 2px solid #0b2545; outline-offset: -4px; }
+  .row .due:not(.near), .row .busy { color: var(--title-edge); background: #fff; }
+  .row .plain:not(.on), .row .del:hover:not(:disabled), .row .del:focus-visible { background: #fff; }
   .ren-form { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 6px 10px; }
   .ren-form input { flex: 1; min-width: 0; padding: 8px 10px; font: inherit; font-size: 1.05rem;
     border: 1px solid var(--line, #d0d5dd); border-radius: .35rem; }
@@ -1424,30 +1594,6 @@ PAGE = """<!doctype html>
   .cal-chip.open { background: #e8f0fe; color: var(--primary-dark); }
   .cal-more { padding: 0 6px; font-size: .72rem; color: var(--muted); }
   @media (max-width: 700px) { .cal-bar, .cal-chip { font-size: .68rem; padding: 0 3px; } }
-  #share-dlg { width: min(30rem, calc(100vw - 2rem)); padding: 0; border: 0; border-radius: .5rem; box-shadow: var(--shadow); }
-  #share-dlg::backdrop { background: rgba(40, 42, 54, .35); }
-  #share-form { display: grid; gap: .75rem; padding: 1.25rem; }
-  #share-form h2 { margin: 0; font-size: 1.05rem; color: var(--primary); }
-  .share-note { margin: 0; font-size: .85rem; line-height: 1.55; word-break: keep-all; }
-  .share-sw { display: flex; align-items: center; gap: .5rem; font-size: .95rem; color: var(--ink); cursor: pointer; }
-  .share-sw input { width: 1.1rem; height: 1.1rem; }
-  .share-sw:has(input:disabled) { opacity: .5; cursor: default; }
-  #share-where { display: grid; justify-items: center; gap: .5rem; padding: 1rem; border: 1px solid var(--line); border-radius: .5rem; }
-  #share-qr svg { display: block; width: 11rem; height: 11rem; }
-  #share-url { display: grid; gap: .2rem; text-align: center; }
-  #share-url b { font-size: 1.15rem; color: var(--ink); user-select: all; word-break: break-all; }
-  #share-url span { font-size: .8rem; color: var(--muted); }
-  #share-err { margin: 0; color: var(--bad); font-size: .85rem; }
-  #share-err:empty { display: none; }
-  #share-form .acts { display: flex; }
-  #share-form .acts .gap { flex: 1; }
-  .share-badge { margin-left: auto; padding: 0 .5rem; font-size: .72rem; border-radius: 99px; color: var(--muted); background: var(--soft); }
-  .share-badge.on { color: #fff; background: var(--ok); }
-  /* 다른 컴퓨터에서 보기 전용으로 들어왔을 때: 고치는 버튼을 숨기고 위에 알림 띠를 둔다 */
-  body.viewonly :is(#drop, #pending, #note, .memo, #card-upload .actions, .del, .ren, .memo-box button, .cls-row button,
-                    .fav, #cal-add) { display: none !important; }
-  body.viewonly #card-upload .card-body::before { content: '보기 전용으로 접속했어요. 파일 등록과 수정은 앱을 켠 컴퓨터에서만 할 수 있어요.';
-                    display: block; font-size: .9rem; line-height: 1.55; word-break: keep-all; }
   #sched-dlg { width: min(28rem, calc(100vw - 2rem)); padding: 0; border: 0; border-radius: .5rem; box-shadow: var(--shadow); }
   #sched-dlg::backdrop { background: rgba(40, 42, 54, .35); }
   #sched-form { display: grid; gap: .7rem; padding: 1.25rem; }
@@ -1613,15 +1759,15 @@ PAGE = """<!doctype html>
   .del:hover:not(:disabled), .del:focus-visible { color: var(--bad); border-color: var(--bad); background: #e74a3b14; }
   /* 내용 상자를 부드럽게 펼치는 틀: 높이를 0 에서 내용 높이까지(grid 의 0fr → 1fr) 늘리면서 서서히 나타낸다.
      접혀 있을 때는 안쪽을 숨겨서(visibility) 보이지 않는 '읽기' 링크에 탭 키가 가지 않게 한다 */
-  .fold { display: grid; grid-template-rows: 0fr; margin: 0 0 0 44px; opacity: 0;
+  .fold { display: grid; grid-template-rows: 0fr; margin: 0 72px 0 44px; opacity: 0;
           transition: grid-template-rows .35s ease, margin-top .35s ease, opacity .3s ease; }
   .rec.open .fold { grid-template-rows: 1fr; margin-top: -10px; opacity: 1; }
   .clip { min-height: 0; overflow: hidden; visibility: hidden; transition: visibility 0s .35s; }
   .rec.open .clip { visibility: visible; transition-delay: 0s; }
-  .kids { padding: 22px 14px 12px; background: #fff; border: 1px solid var(--line); border-radius: .35rem; }
+  .kids { padding: 22px 14px 12px; background: #fff; border: 2px solid var(--frame); border-radius: .35rem; }
   @media (max-width: 575px) {
     .row { margin-right: 20px; }
-    .fold { margin-left: 20px; }
+    .fold { margin-left: 20px; margin-right: 32px; }
   }
   /* 컴퓨터에서 '애니메이션 줄이기' 를 켜 둔 경우: 튀는 효과 없이 짧게만 움직인다 */
   @media (prefers-reduced-motion: reduce) {
@@ -1633,14 +1779,14 @@ PAGE = """<!doctype html>
   /* 등록한 파일 목록: 파일마다 위아래로 선을 그어 서로 다른 파일이 확실히 나뉘어 보이게 하고,
      목록 아래에도 굵은 선을 그어 그 아래 메모 · 분류와도 구분한다 */
   .kids > ul { list-style: none; margin: 0 0 12px; padding: 0;
-               border-top: 1px solid var(--line-strong); border-bottom: 2px solid var(--line-strong); }
+               border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
   .kids > ul > li { display: flex; justify-content: space-between; align-items: center; gap: 12px;
                     padding: 9px 8px 9px 10px; font-size: .95rem; border-left: 3px solid var(--primary); }
-  .kids > ul > li + li { border-top: 1px solid var(--line-strong); }
+  .kids > ul > li + li { border-top: 1px solid var(--line); }
   .kids > ul > li:nth-child(even) { background: var(--page); }
   .kids li { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
   /* 펼친 기록과 그 아래 기록 사이도 선으로 나눈다 */
-  .rec.open { padding-bottom: 16px; margin-bottom: 18px; border-bottom: 1px dashed var(--line-strong); }
+  .rec.open { padding-bottom: 20px; margin-bottom: 22px; border-bottom: 2px solid var(--edge); }
   .kids li span { min-width: 0; overflow-wrap: anywhere; }
   .file-acts { flex: none; display: flex; gap: 6px; }   /* 파일 이름 오른쪽의 '읽기' · '저장' 버튼 */
   .kids i { font-style: normal; font-size: .85rem; }
@@ -1650,6 +1796,20 @@ PAGE = """<!doctype html>
   .kids p { margin: 8px 0 0; font-size: .85rem; overflow-wrap: anywhere; }
   .kids .memo-text { padding: 8px 10px; border-radius: .35rem; background: var(--page); }
   .memo-box { margin-top: 8px; }
+  /* 맨 아래 줄: 왼쪽에 AI 요약(요약 글은 한 줄을 다 쓴다), 오른쪽에 분류 직접 고르기 */
+  .kids-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-top: 8px; }
+  .kids-foot .cls-row { margin: 0 0 0 auto; }
+  .ai-sum { display: contents; }
+  .ai-sum .tags { flex: 1 0 100%; margin: 0; }
+  .ai-btn { padding: .45rem 1.05rem; font: inherit; font-size: .95rem; color: #fff; background: var(--navy);
+            border: 0; border-radius: .5rem; box-shadow: 0 2px 6px #1f2f6b40; cursor: pointer; transition: background-color .15s ease; }
+  .ai-btn:hover:not(:disabled) { background: #141f4d; }
+  .ai-btn:focus-visible { outline: 3px solid #1f2f6b80; outline-offset: 2px; }
+  .ai-btn:disabled { opacity: .65; cursor: default; }
+  .ai-hint { display: inline-block; font-size: .85rem; color: var(--muted); word-break: keep-all; }
+  /* 펼친 안쪽을 파일 | 메모 | 신청 기간 · 목적 | 분류 · AI 요약 으로 옅은 선을 그어 나눈다 */
+  .kids > .memo-box, .kids > .memo-box + *, .kids > .sec { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .kids.over { border-color: var(--primary); background: var(--tint); }   /* 파일을 끌어 올렸을 때 */
   .memo-box .memo-text { margin: 0 0 6px; }
   .memo-box textarea { font-size: .85rem; }
   .memo-bar { display: flex; gap: 8px; margin-top: 6px; }
@@ -1733,7 +1893,6 @@ PAGE = """<!doctype html>
           border-radius: .4rem; background: var(--page); animation: pull-in .35s ease both; }
   .pull b { display: block; margin-bottom: 6px; color: var(--primary); }
   .pull pre { margin: 0 0 8px; font: inherit; font-size: .88rem; line-height: 1.6; white-space: pre-wrap; word-break: keep-all; color: var(--ink); }
-  html.present .pull pre { font-size: .95rem; }
   @keyframes pull-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) { .pull, .pull-btn.coached { animation: none; } }
   .ai-score b { display: block; font-size: 1.15rem; font-weight: 800; color: var(--ink); }
@@ -1792,26 +1951,6 @@ PAGE = """<!doctype html>
       <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v18M11 7h9M11 16h9"/><circle cx="6" cy="7" r="2" fill="currentColor"/><circle cx="6" cy="16" r="2" fill="currentColor"/></svg>
       <span>활동 타임라인 · 달력</span>
     </a>
-    <hr>
-    <div class="side-head">시연</div>
-    <button type="button" class="nav-link nav-parent" id="nav-demo" aria-expanded="false" aria-controls="nav-demo-sub">
-      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M12 16v4M8 20h8M10 8.5l4 1.5-4 1.5z"/></svg>
-      <span>시연용 화면</span>
-      <svg class="i caret" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
-    </button>
-    <div class="nav-sub" id="nav-demo-sub" hidden>
-      <a class="nav-link demo-go" href="#upload"><span>① 파일 등록</span></a>
-      <a class="nav-link demo-go" href="#search-ai"><span>② AI 기반 검색</span></a>
-      <a class="nav-link demo-go" href="#page-top"><span>③ 워크플로우 (홈)</span></a>
-      <button type="button" class="nav-link" id="present-toggle" aria-pressed="false"><span>큰 글씨 시연 모드: 꺼짐</span></button>
-    </div>
-    <hr>
-    <div class="side-head">공유</div>
-    <button type="button" class="nav-link" id="nav-share">
-      <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5a10 10 0 0 1 14 0M8 15.5a5.5 5.5 0 0 1 8 0"/><circle cx="12" cy="19" r="1.2" fill="currentColor"/><path d="M2 9.5a14.5 14.5 0 0 1 20 0"/></svg>
-      <span>같은 네트워크에 공개</span>
-      <span class="share-badge" id="share-badge">꺼짐</span>
-    </button>
     <hr>
     <div class="side-head">내보내기</div>
     <button type="button" class="nav-link" id="side-save" disabled>
@@ -2172,22 +2311,6 @@ PAGE = """<!doctype html>
         <button type="button" class="plain" id="sched-cancel">취소</button>
         <button type="submit" class="btn">저장</button>
       </div>
-    </form>
-  </dialog>
-
-  <dialog id="share-dlg" aria-labelledby="share-head">
-    <form id="share-form" method="dialog">
-      <h2 id="share-head">같은 네트워크에 공개</h2>
-      <p class="share-note">같은 와이파이에 있는 사람이 아래 주소나 QR 코드로 들어와 함께 쓸 수 있어요 (지금은 시연용으로 처음부터 켜져 있어요).
-        비밀번호가 없으니 시연이 끝나면 꺼 두세요.</p>
-      <label class="share-sw"><input type="checkbox" id="share-on"> 공개하기</label>
-      <label class="share-sw"><input type="checkbox" id="share-edit"> 다른 사람도 파일 등록 · 삭제 · 수정 허용</label>
-      <div id="share-where" hidden>
-        <div id="share-qr"></div>
-        <div id="share-url"></div>
-      </div>
-      <p id="share-err" role="alert"></p>
-      <div class="acts"><span class="gap"></span><button class="plain" value="close">닫기</button></div>
     </form>
   </dialog>
 
@@ -2607,6 +2730,109 @@ function tagRow(parent, title, values, emptyText) {
   add(p, 'b', title);
   if (Array.isArray(values) && values.length) values.forEach(v => add(p, 'span', v));
   else add(p, 'i', emptyText);
+}
+
+// 이미 등록한 기록에 파일 더 넣기: 파일 목록 아래 버튼, 또는 펼친 상자에 끌어다 놓기
+const adding = new Set();   // 지금 파일을 보내고 있는 기록들 (목록을 다시 그려도 두 번 누르지 못하게)
+function addFilesButton(kids, it) {
+  if (it.demo) return;   // 사용법 안내용 예시 기록은 서버에 없다
+  const btn = add(kids, 'button');
+  btn.type = 'button';
+  btn.className = 'plain add-file';
+  btn.setAttribute('aria-label', `${it.title} 기록에 파일 추가`);
+  const paint = () => {
+    btn.disabled = adding.has(it.file) || !!it.pending;
+    btn.textContent = adding.has(it.file) ? '추가하는 중…' : '＋ 파일 추가';
+    btn.title = it.pending ? 'AI 분류가 끝나면 추가할 수 있어요' : '이 상자에 파일을 끌어다 놓아도 됩니다';
+  };
+  paint();
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.multiple = true;
+  input.accept = pick.accept;
+  const send = async files => {
+    if (btn.disabled || !files.length) return;
+    adding.add(it.file);
+    paint();
+    try {
+      if (files.reduce((sum, f) => sum + f.size, 0) > MAX_MB * 1024 * 1024) {
+        throw new Error(`파일이 너무 큽니다 (한 번에 최대 ${MAX_MB}MB)`);
+      }
+      const body = new FormData();
+      body.append('to', it.file);
+      files.forEach(f => body.append('file', f));
+      const res = await fetch('/api/add-files', { method: 'POST', body });
+      const data = await res.json();
+      const why = (data.skipped || []).map(s => `${s.file}: ${s.error}`).join('\\n');
+      if (!res.ok) throw new Error(data.error + (why ? '\\n' + why : ''));
+      opened.delete(it.file);
+      opened.add(data.item.file);   // 파일이 늘면 기록의 구분 이름이 바뀐다. 펼친 상태는 그대로 둔다
+      if (data.pending) watchJob(data.item.pending, filesOf(data.item));
+      if (why) alert(`추가하지 못한 파일이 있습니다.\\n${why}`);
+      adding.delete(it.file);
+      await refresh();
+    } catch (e) {
+      alert(`파일을 추가하지 못했습니다: ${e.message}`);
+    } finally {
+      adding.delete(it.file);
+      paint();
+    }
+  };
+  btn.addEventListener('click', () => input.click());
+  input.addEventListener('change', () => { const files = [...input.files]; input.value = ''; send(files); });
+  const canDrop = e => !btn.disabled && e.dataTransfer.types.includes('Files');
+  kids.addEventListener('dragover', e => { if (canDrop(e)) kids.classList.add('over'); });
+  kids.addEventListener('dragleave', e => { if (!kids.contains(e.relatedTarget)) kids.classList.remove('over'); });
+  kids.addEventListener('drop', e => { kids.classList.remove('over'); if (canDrop(e)) send([...e.dataTransfer.files]); });
+}
+
+// AI 요약: 등록할 때는 돌리지 않고, 버튼을 누른 기록만 요약한다. 오래 걸리는 동안 메모 쓰기 등이
+// 지워지지 않게, 끝나면 목록 전체가 아니라 이 칸만 다시 그린다
+const summarizing = new Set();
+function paintSummary(box, it) {
+  box.replaceChildren();
+  if (it.activity) {
+    const p = add(box, 'p');
+    p.className = 'tags';
+    add(p, 'b', 'AI 요약');
+    add(p, 'i', it.activity);
+  }
+  if (it.demo) return;
+  const on = summarizing.has(it.file);
+  const btn = add(box, 'button', on ? '요약하는 중…' : it.activity ? '✦ 다시 요약하기' : '✦ AI 요약');
+  btn.type = 'button';
+  // 아직 요약이 없으면 눈에 띄는 남색 버튼 + 설명, 이미 있으면 작은 '다시 요약하기'
+  btn.className = it.activity && !on ? 'plain' : 'ai-btn';
+  btn.disabled = on || !!it.pending;
+  if (btn.className === 'ai-btn') {
+    add(box, 'span', on ? '문서를 읽고 있어요. 그동안 다른 일을 해도 돼요'
+                        : 'AI가 문서를 읽고 어떤 활동인지 한 문장으로 정리해 줘요 (30초쯤 걸려요)').className = 'ai-hint';
+  }
+  btn.title = it.pending ? 'AI 분류가 끝나면 요약할 수 있어요' : '문서를 읽고 한 문장으로 요약합니다. 시간이 조금 걸려요';
+  btn.setAttribute('aria-label', `${it.title} ${btn.textContent}`);
+  btn.addEventListener('click', () => summarize(it.file));
+}
+async function summarize(key) {
+  const repaint = () => {
+    const it = records.find(r => r.file === key);
+    if (it) document.querySelectorAll('.ai-sum').forEach(box => { if (box.dataset.key === key) paintSummary(box, it); });
+  };
+  if (summarizing.has(key)) return;
+  summarizing.add(key);
+  repaint();
+  try {
+    const res = await fetch('/api/summarize', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                                body: JSON.stringify({ file: key }) });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    const it = records.find(r => r.file === key);
+    if (it) it.activity = data.activity;
+  } catch (e) {
+    alert(`요약하지 못했습니다: ${e.message}`);
+  } finally {
+    summarizing.delete(key);
+    repaint();
+  }
 }
 
 // 펼친 내용 안의 메모 칸. '보기'(메모 + 수정 버튼)와 '고치기'(입력 칸 + 저장·취소)를 오간다
@@ -3535,6 +3761,7 @@ function drawRecords(box, items, emptyText) {
         add(li, 'i', '원본 없음');   // 터미널로 넣은 기록처럼 uploads 폴더에 파일이 없는 경우
       }
     });
+    addFilesButton(kids, it);
     // 사진 미리보기: uploads 폴더에 있는 이미지 파일을 작게 보여 준다 (누르면 새 탭에서 크게)
     const photos = filesOf(it).filter(name => readable.has(name) && isPhoto(name));
     if (photos.length) {
@@ -3560,12 +3787,12 @@ function drawRecords(box, items, emptyText) {
       add(p, 'b', '신청 기간');
       add(p, 'i', applyText(it));
     }
-    // Qwen 이 문서를 읽고 쓴 활동 요약 (분류의 근거)
-    if (it.activity) {
+    // 목적: 문서에 적혀 있을 때만 (AI 없이 규칙으로 찾은 것)
+    if (it.purpose) {
       const p = add(kids, 'p');
       p.className = 'tags';
-      add(p, 'b', 'AI 요약');
-      add(p, 'i', it.activity);
+      add(p, 'b', '목적');
+      add(p, 'i', it.purpose);
     }
     if (it.ai_error) {
       const p = add(kids, 'p');
@@ -3576,8 +3803,15 @@ function drawRecords(box, items, emptyText) {
     const old = '예전 기록이라 비어 있습니다 (다시 등록하면 채워집니다)';
     const wait = 'AI가 분류하는 중…';
     tagRow(kids, '활동 유형', it.types, it.pending ? wait : it.types ? '없음' : old);
+    kids.lastElementChild.classList.add('sec');   // 여기부터 분류 칸
     tagRow(kids, '직업기초능력', it.ncs && ncsText(it.ncs), it.pending ? wait : it.ncs ? '단서 부족' : old);
-    const fix = add(kids, 'div');
+    const footer = add(kids, 'div');
+    footer.className = 'kids-foot';
+    const sum = add(footer, 'div');
+    sum.className = 'ai-sum';
+    sum.dataset.key = it.file;
+    paintSummary(sum, it);
+    const fix = add(footer, 'div');
     fix.className = 'cls-row';
     const edit = add(fix, 'button', '✎ 분류 직접 고르기');
     edit.type = 'button';
@@ -3585,7 +3819,6 @@ function drawRecords(box, items, emptyText) {
     edit.setAttribute('aria-label', `${it.title} 분류 직접 고르기`);
     edit.addEventListener('click', () => openClasses(it));
     if (it.checked) add(fix, 'span', '✓ 직접 고른 분류').className = 'checked';
-    if (it.program) add(kids, 'p', it.program).className = 'meta';
 
     // open 클래스만 바꾸면 CSS 가 내용 상자를 부드럽게 펼치고 동그라미를 키운다
     const show = on => {
@@ -3635,56 +3868,6 @@ for (const id of ['go-home', 'brand']) {
 }
 // 펼친 메뉴는 메뉴 항목을 고르거나, 메뉴 밖을 누르거나, Esc 를 누르면 다시 위로 접힌다
 $('side').addEventListener('click', e => { if (e.target.closest('.nav-link:not(.nav-parent)')) setMenu(false); });
-// ── 같은 네트워크에 공개 (설정은 이 컴퓨터에서만. 다른 컴퓨터에서 열면 메뉴가 숨고, 보기 전용이면 고치는 버튼도 숨는다) ──
-function showShare(d) {
-  $('share-on').checked = d.on;
-  $('share-edit').checked = d.edit;
-  $('share-edit').disabled = !d.on;
-  $('share-badge').textContent = d.on ? '켜짐' : '꺼짐';
-  $('share-badge').classList.toggle('on', d.on);
-  $('share-where').hidden = !d.on;
-  const box = $('share-url');
-  box.replaceChildren();
-  $('share-qr').innerHTML = d.on ? (d.qr || '') : '';   // 서버가 만든 QR 그림 (주소만 들어 있다)
-  if (!d.on) return;
-  if (!d.urls.length) { add(box, 'span', '네트워크 주소를 찾지 못했어요. 와이파이에 연결돼 있는지 확인하세요.'); return; }
-  d.urls.forEach(u => add(box, 'b', u));
-  add(box, 'span', '휴대폰 카메라로 QR 코드를 찍거나, 주소를 브라우저에 입력하세요');
-}
-async function setShare(body) {
-  $('share-err').textContent = '';
-  try {
-    const res = await fetch('/api/share', { method: body ? 'POST' : 'GET',
-      headers: body ? { 'Content-Type': 'application/json' } : undefined, body: body ? JSON.stringify(body) : undefined });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error);
-    showShare(data);
-  } catch (e) { $('share-err').textContent = `공개 설정을 바꾸지 못했습니다: ${e.message}`; }
-}
-$('nav-share').addEventListener('click', () => { setShare(); $('share-dlg').showModal(); });
-$('share-on').addEventListener('change', e => setShare({ on: e.target.checked }));
-$('share-edit').addEventListener('change', e => setShare({ edit: e.target.checked }));
-fetch('/api/me').then(r => r.json()).then(me => {
-  document.body.classList.toggle('viewonly', !me.edit);
-  if (me.remote) { $('nav-share').hidden = true; $('nav-share').previousElementSibling.hidden = true; }
-  else setShare();
-}).catch(() => {});
-
-// ── 시연용 화면: 고르면 '큰 글씨 시연 모드' 가 켜진다 (발표 화면에서 뒤쪽까지 읽히게). 다음에 열어도 기억 ──
-function setPresent(on) {
-  document.documentElement.classList.toggle('present', on);
-  localStorage.setItem('present', on ? '1' : '0');
-  $('present-toggle').setAttribute('aria-pressed', String(on));
-  $('present-toggle').querySelector('span').textContent = `큰 글씨 시연 모드: ${on ? '켜짐' : '꺼짐'}`;
-}
-setPresent(localStorage.getItem('present') === '1');
-$('nav-demo').addEventListener('click', () => {
-  const open = $('nav-demo').getAttribute('aria-expanded') !== 'true';
-  $('nav-demo').setAttribute('aria-expanded', String(open));
-  $('nav-demo-sub').hidden = !open;
-});
-document.querySelectorAll('.demo-go').forEach(a => a.addEventListener('click', () => setPresent(true)));
-$('present-toggle').addEventListener('click', () => setPresent(!document.documentElement.classList.contains('present')));
 $('nav-search').addEventListener('click', () => {
   const open = $('nav-search').getAttribute('aria-expanded') !== 'true';
   $('nav-search').setAttribute('aria-expanded', String(open));
@@ -4289,7 +4472,8 @@ function saveImage(items, filtered) {
       if (it.apply_start || it.apply_end) extra('신청 기간', [applyText(it)]);
       extra('파일', filesOf(it));
       if (it.memo) extra('메모', [it.memo]);
-      if (it.program) parts.push({ text: it.program, px: 13, color: SUB, lh: 20, gap: 8 });
+      if (it.purpose) extra('목적', [it.purpose]);
+      if (it.activity) extra('AI 요약', [it.activity]);
     }
     let h = 28;   // 상자 위아래 여백
     for (const p of parts) {
@@ -4912,6 +5096,10 @@ def startup() -> None:
     except Exception as e:
         print(f"예전 기록의 신청 기간을 채우지 못했습니다 (건너뜀): {e}")
     try:
+        backfill_purpose()  # 예전에 등록한 기록에 목적 채우기
+    except Exception as e:
+        print(f"예전 기록의 목적을 채우지 못했습니다 (건너뜀): {e}")
+    try:
         backfill_ncs()  # 예전에 등록한 기록에 직업기초능력 채우기
     except Exception as e:
         print(f"예전 기록의 직업기초능력을 채우지 못했습니다 (건너뜀): {e}")
@@ -4922,4 +5110,4 @@ def startup() -> None:
 
 if __name__ == "__main__":
     startup()
-    app.run(host="0.0.0.0", port=5000)   # 다른 컴퓨터는 '같은 네트워크에 공개' 를 켰을 때만 들어온다 (share.py)
+    app.run(host="127.0.0.1", port=5000)   # 이 컴퓨터에서만 열린다
